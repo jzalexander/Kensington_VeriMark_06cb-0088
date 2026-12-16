@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+
+repo_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$repo_root"
+
+source "$repo_root/tools/probe-build.sh"
+probe_build tools/probe-enumeration.c .work/probe-enumeration
+
+LD_LIBRARY_PATH="$probe_library_path${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+    .work/probe-enumeration

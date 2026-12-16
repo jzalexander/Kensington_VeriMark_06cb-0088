@@ -1,0 +1,86 @@
+diff --git a/libfprint/meson.build b/libfprint/meson.build
+index f11533c..db79815 100644
+--- a/libfprint/meson.build
++++ b/libfprint/meson.build
+@@ -130,6 +130,23 @@ driver_sources = {
+         'drivers/synaptics/synaptics.c',
+         'drivers/synaptics/bmkt_message.c',
+     ),
++    'validity_0088' : files(
++        'drivers/validity-0088/validity.c',
++        'drivers/validity-0088/validity-actions.c',
++        'drivers/validity-0088/validity-capture-builder.c',
++        'drivers/validity-0088/validity-calibration.c',
++        'drivers/validity-0088/validity-commands.c',
++        'drivers/validity-0088/validity-crypto.c',
++        'drivers/validity-0088/validity-handshake.c',
++        'drivers/validity-0088/validity-init-data.c',
++        'drivers/validity-0088/validity-enroll-data.c',
++        'drivers/validity-0088/validity-feature-extract.c',
++        'drivers/validity-0088/validity-feature-match.c',
++        'drivers/validity-0088/validity-feature-profile.c',
++        'drivers/validity-0088/validity-pairing.c',
++        'drivers/validity-0088/validity-protocol.c',
++        'drivers/validity-0088/validity-pubkeys.c',
++    ),
+     'goodixmoc' : files(
+         'drivers/goodixmoc/goodix.c',
+         'drivers/goodixmoc/goodix_proto.c',
+@@ -169,5 +186,10 @@
+ drivers_sources = []
+ drivers_cflags = []
++# The native feature profile is qualified with these floating-point rules.
++# This also applies to co-selected drivers; other builds are unchanged.
++if 'validity_0088' in drivers
++    drivers_cflags += ['-fno-fast-math', '-ffp-contract=off']
++endif
+ foreach driver: drivers
+     drivers_sources += driver_sources[driver]
+ endforeach
+diff --git a/meson.build b/meson.build
+index ab09dc1..60f4926 100644
+--- a/meson.build
++++ b/meson.build
+@@ -134,6 +134,7 @@ drivers_info = {
+     'egis_etu905': {},
+     'vcom5s': {},
+     'synaptics': {},
++    'validity_0088': { 'helper': ['openssl'] },
+     'elan': { 'endian_dependent': true },
+     'elanmoc': {},
+     'uru4000': { 'helper': ['openssl'] },
+diff --git a/tests/meson.build b/tests/meson.build
+--- a/tests/meson.build
++++ b/tests/meson.build
+@@ -469,3 +469,31 @@
+             'LIBFPRINT_TEST_WRAPPER=' + ' '.join(libfprint_wrapper),
+         ])
+ endif
++
++if 'validity_0088' in drivers
++    # Every suite includes its real owners so both variants instrument them.
++    validity_suites = [
++        ['calibration-preparation', []],
++        ['pairing-ceremony', []],
++        ['pairing-snapshot', []],
++        ['tls-crypto', []],
++        ['cached-tls', []],
++        ['native-open', ['-fno-fast-math', '-ffp-contract=off']],
++    ]
++    foreach suite : validity_suites
++        foreach variant : ['ordinary', 'ubsan']
++            sanitizer = variant == 'ubsan' ? ['-fsanitize=undefined', '-fno-sanitize-recover=undefined'] : []
++            validity_test = executable('test-validity-' + suite[0] + '-' + variant,
++                sources: 'test-' + suite[0] + '.c',
++                include_directories: include_directories('../libfprint/drivers/validity-0088'),
++                dependencies: libfprint_private_dep,
++                c_args: common_cflags + sanitizer + suite[1],
++                link_args: sanitizer,
++                link_with: libfprint_drivers,
++                link_whole: test_utils,
++                install: false)
++            test('validity-' + suite[0] + '-' + variant, validity_test,
++                suite: ['validity-0088', 'validity-' + suite[0]], env: envs, timeout: 120)
++        endforeach
++    endforeach
++endif

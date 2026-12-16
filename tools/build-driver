@@ -1,0 +1,105 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+
+readonly UPSTREAM_URL=https://gitlab.freedesktop.org/libfprint/libfprint.git
+readonly UPSTREAM_COMMIT=6f9479c3d55f847c1b3769f28ceb99227f9858cf
+
+repo_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$repo_root"
+
+for command_name in git meson ninja gcc pkg-config sha256sum; do
+    command -v "$command_name" >/dev/null 2>&1 || {
+        echo "build-driver: missing required command: $command_name" >&2
+        exit 1
+    }
+done
+
+for package_name in glib-2.0 gio-unix-2.0 gobject-2.0 gmodule-2.0 gusb openssl; do
+    pkg-config --exists "$package_name" || {
+        echo "build-driver: missing development package: $package_name" >&2
+        exit 1
+    }
+done
+
+driver_hash="$({
+    find drivers/validity-0088 -type f -print0 \
+        | LC_ALL=C sort -z \
+        | xargs -0 sha256sum
+    sha256sum patches/libfprint-meson.patch
+} | sha256sum | cut -d' ' -f1)"
+
+worktree=".work/libfprint-${UPSTREAM_COMMIT:0:12}-${driver_hash:0:12}"
+
+if [[ ! -d "$worktree/.git" ]]; then
+    mkdir -p .work
+    git init --quiet "$worktree"
+    git -C "$worktree" remote add origin "$UPSTREAM_URL"
+    git -C "$worktree" fetch --quiet --depth 1 origin "$UPSTREAM_COMMIT"
+    git -C "$worktree" checkout --quiet --detach FETCH_HEAD
+
+    cp -a drivers/validity-0088 "$worktree/libfprint/drivers/"
+    git -C "$worktree" apply "$repo_root/patches/libfprint-meson.patch"
+fi
+
+actual_commit="$(git -C "$worktree" rev-parse HEAD)"
+if [[ "$actual_commit" != "$UPSTREAM_COMMIT" ]]; then
+    echo "build-driver: unexpected upstream commit: $actual_commit" >&2
+    exit 1
+fi
+
+if [[ ! -f "$worktree/libfprint/drivers/validity-0088/validity.c" ]]; then
+    echo "build-driver: prepared source is missing the validity-0088 driver" >&2
+    exit 1
+fi
+
+# Refuse altered prepared inputs; preserve the selected tree for inspection.
+if ! driver_mismatch="$(git diff --no-index --name-only -- \
+    drivers/validity-0088 "$worktree/libfprint/drivers/validity-0088")"; then
+    echo "build-driver: prepared driver differs: ${driver_mismatch%%$'\n'*}; preserved: $worktree" >&2
+    exit 1
+fi
+
+expected="$(mktemp -d)"
+trap 'rm -rf -- "$expected"' EXIT
+mkdir -p "$expected/libfprint" "$expected/tests"
+for integration in meson.build libfprint/meson.build tests/meson.build; do
+    git -C "$worktree" show "$UPSTREAM_COMMIT:$integration" > "$expected/$integration"
+done
+git -C "$expected" apply "$repo_root/patches/libfprint-meson.patch"
+for integration in meson.build libfprint/meson.build tests/meson.build; do
+    if ! git diff --no-index --quiet -- \
+        "$expected/$integration" "$worktree/$integration"; then
+        echo "build-driver: prepared integration differs: $worktree/$integration; preserved: $worktree" >&2
+        exit 1
+    fi
+done
+
+# Maintain the synthetic proof in the hash-selected snapshot even when only
+# tests change. The owner is included by the test, so UBSan covers callbacks.
+cp tests/test-pairing-ceremony.c tests/test-calibration-preparation.c tests/test-pairing-snapshot.c tests/test-tls-crypto.c tests/test-cached-tls.c tests/test-native-open.c tests/validity-test-peer.h tests/validity-test-calibration.h tests/validity-test-features.h tests/validity-test-reader.h "$worktree/tests/"
+
+if [[ ! -d "$worktree/builddir" ]]; then
+    meson setup "$worktree/builddir" "$worktree" \
+        -Ddrivers=validity_0088 \
+        -Ddoc=false \
+        -Dintrospection=false \
+        -Dinstalled-tests=false \
+        -Dudev_rules=disabled \
+        -Dudev_hwdb=disabled
+fi
+
+meson compile -C "$worktree/builddir"
+
+library="$worktree/builddir/libfprint/libfprint-2.so.2"
+if [[ ! -e "$library" ]]; then
+    echo "build-driver: expected library was not produced: $library" >&2
+    exit 1
+fi
+
+meson test -C "$worktree/builddir" --suite validity-0088 --print-errorlogs
+
+echo "build-driver: PASS"
+echo "upstream=$UPSTREAM_COMMIT"
+echo "worktree=$repo_root/$worktree"
+echo "library=$repo_root/$library"

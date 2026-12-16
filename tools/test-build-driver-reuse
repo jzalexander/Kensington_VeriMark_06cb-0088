@@ -1,0 +1,175 @@
+#!/usr/bin/env python3
+
+from pathlib import Path
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import tempfile
+
+
+UPSTREAM_COMMIT = '6f9479c3d55f847c1b3769f28ceb99227f9858cf'
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def find_upstream_checkout():
+    for candidate in sorted((ROOT / '.work').glob('libfprint-6f9479c3d55f-*')):
+        if not (candidate / '.git').is_dir():
+            continue
+        result = subprocess.run(
+            ['git', '-C', str(candidate), 'cat-file', '-e',
+             UPSTREAM_COMMIT + '^{commit}'],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if result.returncode == 0:
+            return candidate
+    raise SystemExit(
+        'test-build-driver-reuse: no local pinned upstream checkout; '
+        'run tools/build-driver first')
+
+
+def write_executable(path, text):
+    path.write_text(text)
+    path.chmod(0o755)
+
+
+def snapshot(root):
+    return {
+        str(path.relative_to(root)): hashlib.sha256(path.read_bytes()).hexdigest()
+        for path in root.rglob('*') if path.is_file()
+    }
+
+
+def main():
+    upstream = find_upstream_checkout()
+    with tempfile.TemporaryDirectory(prefix='validity-build-reuse-') as tmp:
+        fixture = Path(tmp) / 'repo'
+        for name in ('drivers', 'patches', 'tests', 'tools', '.work'):
+            (fixture / name).mkdir(parents=True)
+        shutil.copytree(ROOT / 'drivers/validity-0088',
+                        fixture / 'drivers/validity-0088')
+        shutil.copy2(ROOT / 'patches/libfprint-meson.patch', fixture / 'patches')
+        for source in (ROOT / 'tests').iterdir():
+            if source.is_file():
+                shutil.copy2(source, fixture / 'tests')
+        shutil.copy2(ROOT / 'tools/build-driver', fixture / 'tools')
+
+        hash_command = r'''{
+            find drivers/validity-0088 -type f -print0 \
+                | LC_ALL=C sort -z | xargs -0 sha256sum
+            sha256sum patches/libfprint-meson.patch
+        } | sha256sum | cut -d' ' -f1'''
+        driver_hash = subprocess.check_output(
+            ['bash', '-c', hash_command], cwd=fixture, text=True).strip()
+        prepared = fixture / '.work' / (
+            'libfprint-' + UPSTREAM_COMMIT[:12] + '-' + driver_hash[:12])
+        subprocess.run(['git', '-c', 'advice.detachedHead=false', 'clone',
+                        '--quiet', '--shared', str(upstream), str(prepared)],
+                       check=True)
+        subprocess.run(['git', '-c', 'advice.detachedHead=false', '-C',
+                        str(prepared), 'checkout', '--quiet', '--detach',
+                        UPSTREAM_COMMIT], check=True)
+        driver = prepared / 'libfprint/drivers/validity-0088'
+        if driver.exists():
+            shutil.rmtree(driver)
+        shutil.copytree(fixture / 'drivers/validity-0088', driver)
+        subprocess.run(['git', '-C', str(prepared), 'apply',
+                        str(fixture / 'patches/libfprint-meson.patch')], check=True)
+        (prepared / 'builddir').mkdir()
+        (prepared / 'builddir/existing-output').write_text('preserve me\n')
+
+        tests_meson = prepared / 'tests/meson.build'
+        patched_tests = tests_meson.read_bytes()
+        refreshed_sources = {
+            source.name: source.read_bytes()
+            for source in (fixture / 'tests').iterdir()
+            if source.name in (
+                'test-pairing-ceremony.c', 'test-calibration-preparation.c',
+                'test-pairing-snapshot.c', 'test-tls-crypto.c',
+                'test-cached-tls.c', 'test-native-open.c',
+                'validity-test-peer.h', 'validity-test-calibration.h',
+                'validity-test-features.h')
+        }
+
+        bin_dir = Path(tmp) / 'bin'
+        bin_dir.mkdir()
+        write_executable(bin_dir / 'pkg-config', '#!/bin/sh\nexit 0\n')
+        write_executable(
+            bin_dir / 'meson',
+            '#!/bin/sh\nprintf "%s\\n" "$*" >> "$BUILD_REUSE_CALLS"\nexit 97\n')
+        env = dict(os.environ)
+        env['PATH'] = str(bin_dir) + os.pathsep + env['PATH']
+
+        originals = {
+            'driver': (driver / 'validity.c').read_bytes(),
+            'root integration': (prepared / 'meson.build').read_bytes(),
+            'driver integration':
+                (prepared / 'libfprint/meson.build').read_bytes(),
+        }
+
+        def restore():
+            (driver / 'validity.c').write_bytes(originals['driver'])
+            (prepared / 'meson.build').write_bytes(originals['root integration'])
+            (prepared / 'libfprint/meson.build').write_bytes(
+                originals['driver integration'])
+            tests_meson.write_bytes(patched_tests)
+            for name in refreshed_sources:
+                (prepared / 'tests' / name).write_text('stale test source\n')
+
+        cases = [
+            ('first setup', None),
+            ('accepted reuse', None),
+            ('driver', driver / 'validity.c'),
+            ('root integration', prepared / 'meson.build'),
+            ('driver integration', prepared / 'libfprint/meson.build'),
+            ('test integration prefix', tests_meson),
+            ('test integration suffix', tests_meson),
+            ('test integration before setup', tests_meson),
+        ]
+        results = []
+        for name, mismatch in cases:
+            restore()
+            if name in ('first setup', 'test integration before setup'):
+                shutil.rmtree(prepared / 'builddir')
+            elif not (prepared / 'builddir').exists():
+                (prepared / 'builddir').mkdir()
+                (prepared / 'builddir/existing-output').write_text('preserve me\n')
+            if mismatch is not None:
+                alteration = b'# selected-input mismatch\n'
+                original = mismatch.read_bytes()
+                mismatch.write_bytes(original + alteration if 'suffix' in name
+                                     else alteration + original)
+            before = snapshot(prepared)
+            calls = Path(tmp) / (name.replace(' ', '-') + '.calls')
+            run_env = dict(env, BUILD_REUSE_CALLS=str(calls))
+            result = subprocess.run(
+                [str(fixture / 'tools/build-driver')], cwd=fixture,
+                env=run_env, text=True, capture_output=True)
+            meson_calls = calls.read_text() if calls.exists() else ''
+            if mismatch is None:
+                expected_call = 'setup ' if name == 'first setup' else 'compile '
+                if result.returncode != 97 or not meson_calls.startswith(expected_call):
+                    raise AssertionError(
+                        f'{name}: did not reach Meson sentinel:\n{result.stderr}')
+                if tests_meson.read_bytes() != patched_tests:
+                    raise AssertionError(f'{name}: patched test registration changed')
+                for source, expected in refreshed_sources.items():
+                    if (prepared / 'tests' / source).read_bytes() != expected:
+                        raise AssertionError(f'{name}: test source not refreshed: {source}')
+            else:
+                if result.returncode != 1 or meson_calls:
+                    raise AssertionError(
+                        f'{name}: mismatch reached Meson or wrong exit:\n{result.stderr}')
+                if before != snapshot(prepared):
+                    raise AssertionError(f'{name}: rejected tree bytes changed')
+                if str(mismatch.relative_to(prepared)) not in result.stderr:
+                    raise AssertionError(f'{name}: mismatch path was not reported')
+            results.append({'case': name, 'exit': result.returncode,
+                            'meson_calls': meson_calls.strip()})
+
+        print(json.dumps(results, separators=(',', ':')))
+        print('test-build-driver-reuse: PASS')
+
+
+if __name__ == '__main__':
+    main()

@@ -1,0 +1,24 @@
+# Reproducible local build worktrees and output.
+/.work/
+/build/
+
+# Sensitive or machine-specific reverse-engineering evidence.
+/evidence/raw/
+/evidence/private/
+*.pcap
+*.pcapng
+*.usbmon
+*.dmp
+*.qcow2
+*.iso
+*.pgm
+capture-program.bin
+clean-capsule*.bin
+test-storage.variant
+
+# Local fingerprint and pairing state.
+/.state/
+
+# Tool caches.
+__pycache__/
+*.pyc

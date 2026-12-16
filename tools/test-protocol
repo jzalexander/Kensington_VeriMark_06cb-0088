@@ -1,0 +1,44 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+
+repo_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$repo_root"
+
+mkdir -p .work
+
+run_test_variants() {
+    local suite=$1 variant output
+    local -a sanitizer
+    shift
+
+    for variant in ordinary ubsan; do
+        sanitizer=()
+        if [[ $variant == ubsan ]]; then
+            sanitizer=(-fsanitize=undefined -fno-sanitize-recover=undefined)
+        fi
+        output=".work/test-$suite-$variant"
+        cc -std=gnu11 -Wall -Wextra -Werror "${sanitizer[@]}" \
+            -Idrivers/validity-0088 "tests/test-$suite.c" \
+            "drivers/validity-0088/validity-$suite.c" "$@" -o "$output"
+        "$output"
+    done
+}
+
+run_test_variants protocol $(pkg-config --cflags --libs gio-2.0 glib-2.0)
+run_test_variants capture-builder $(pkg-config --cflags --libs gio-2.0 glib-2.0) \
+    -Wl,--wrap=g_try_malloc0
+
+umask 077
+run_test_variants feature-match $(pkg-config --cflags --libs glib-2.0) -lm \
+    -Wl,--wrap=g_try_malloc0
+run_test_variants calibration $(pkg-config --cflags --libs glib-2.0 gio-2.0) \
+    -Wl,--wrap=g_try_malloc0
+
+# Check the fixed mathematical profile before compiling the extractor.
+python3 -I -B tools/generate-feature-profile.py --check
+python3 -I -B tests/test-feature-profile.py
+
+run_test_variants feature-extract -fno-fast-math -ffp-contract=off \
+    drivers/validity-0088/validity-feature-profile.c \
+    $(pkg-config --cflags --libs glib-2.0) -lm -Wl,--wrap=g_try_malloc0

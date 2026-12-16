@@ -1,0 +1,61 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+
+repo_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$repo_root"
+
+for script in tools/build-driver tools/build-initialization-probe \
+    tools/build-open-probe tools/check \
+    tools/extract-clean-capsule tools/probe-build.sh \
+    tools/probe-enumeration tools/test-protocol; do
+    bash -n "$script"
+done
+git diff --check
+
+if git ls-files -z | tr '\0' '\n' \
+    | grep -E '(^|/)(evidence/(raw|private)/|agent_docs$|capture-program\.bin$|clean-capsule[^/]*\.bin$|test-storage\.variant$)|\.(pcap|pcapng|usbmon|dmp|qcow2|iso|pgm)$' \
+    >/dev/null; then
+    echo "check: sensitive or machine-local evidence is tracked" >&2
+    exit 1
+fi
+
+if ! grep -Fq "VALIDITY0088_FLASH_LIVE" drivers/validity-0088/validity-pairing.c; then
+    echo "check: persistent flash path lacks its explicit opt-in gate" >&2
+    exit 1
+fi
+
+if ! grep -Fq 'VALIDITY0088_ALLOW_CLASS4_PAIRING' \
+    drivers/validity-0088/validity-pretls-pair.c; then
+    echo "check: pre-TLS persistent pairing lacks its explicit opt-in gate" >&2
+    exit 1
+fi
+
+if grep -R -Fq 'validity_init_msg4_clean_slate_payload' \
+    drivers/validity-0088; then
+    echo "check: runtime code still references the disproven clean capsule" >&2
+    exit 1
+fi
+
+if grep -R -Fq "g_usb_device_open" drivers/validity-0088; then
+    echo "check: driver bypasses libfprint's explicit device-open boundary" >&2
+    exit 1
+fi
+
+if grep -R -E -q \
+    'VALIDITY0088_(TRY_HARD_RESET|CALIBRATION_CMD|CALIBRATION_OUT|FACTORY_BITS_OUT|CALIB_FLASH_OUT)|VALIDITY_TRACE_HANDSHAKE' \
+    drivers/validity-0088; then
+    echo "check: research-only or secret-tracing path remains in the driver" >&2
+    exit 1
+fi
+
+if grep -R -E -q '\bEC_KEY_' drivers/validity-0088; then
+    echo "check: deprecated OpenSSL EC_KEY API remains in the driver" >&2
+    exit 1
+fi
+
+tools/test-protocol
+tools/build-driver
+tools/test-build-driver-reuse
+
+echo "check: PASS"

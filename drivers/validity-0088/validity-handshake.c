@@ -37,8 +37,7 @@
 
 #include <openssl/bn.h>
 #include <openssl/core_names.h>
-#include <openssl/ec.h>
-#include <openssl/ecdsa.h>
+#include <openssl/crypto.h>
 #include <openssl/err.h>
 #include <openssl/evp.h>
 #include <openssl/rsa.h>
@@ -50,53 +49,6 @@
 
 #define HS_HEADER_LEN     4       /* type(1) + length(3) */
 #define RECORD_HEADER_LEN 5       /* type(1) + version(2) + length(2) */
-
-#ifdef VALIDITY_TRACE_HANDSHAKE
-/* These trace helpers dump private scalars and session keys, so keep them
- * behind an explicit build flag and off in normal debug builds. */
-static void
-debug_hex (const char   *label,
-           const guint8 *data,
-           gsize         len)
-{
-  GString *hex = g_string_sized_new (len * 2);
-
-  for (gsize i = 0; i < len; i++)
-    g_string_append_printf (hex, "%02x", data[i]);
-
-  fp_dbg ("%s len=%zu hex=%s", label, len, hex->str);
-  g_string_free (hex, TRUE);
-}
-
-static void
-debug_handshake_hash (ValiditySession *session,
-                      const char      *label)
-{
-  guint8 hash[32];
-
-  validity_handshake_hash_finish (session, hash);
-  debug_hex (label, hash, sizeof (hash));
-}
-
-static void
-debug_handshake_hash_update (ValiditySession *session,
-                             const char      *label,
-                             const guint8    *data,
-                             gsize            len)
-{
-  char hash_label[96];
-
-  debug_hex (label, data, len);
-  validity_handshake_hash_update (session, data, len);
-  g_snprintf (hash_label, sizeof (hash_label), "%s -> transcript_sha256", label);
-  debug_handshake_hash (session, hash_label);
-}
-#else
-#define debug_hex(label, data, len) \
-  G_STMT_START { } G_STMT_END
-#define debug_handshake_hash_update(session, label, data, len) \
-  validity_handshake_hash_update ((session), (data), (len))
-#endif
 
 /* Wrap one or more handshake-message bodies into a TLS handshake record.
  * `messages` is the concatenated handshake bytes (each starting with the
@@ -174,6 +126,28 @@ parse_server_hello (const guint8 *body, gsize body_len,
   return TRUE;
 }
 
+/* Free any fresh-pair material attached to a session. Safe to call on a
+ * session that never received fresh-pair tags (everything stays NULL). */
+void
+validity_session_clear_fresh_pair (ValiditySession *session)
+{
+  if (session == NULL)
+    return;
+  g_clear_pointer (&session->fresh_pair_cert_body, g_free);
+  session->fresh_pair_cert_body_len = 0;
+  if (session->fresh_pair_rsa_blob != NULL)
+    OPENSSL_clear_free (session->fresh_pair_rsa_blob,
+                        session->fresh_pair_rsa_blob_len);
+  session->fresh_pair_rsa_blob = NULL;
+  session->fresh_pair_rsa_blob_len = 0;
+  if (session->fresh_pair_rsa_key != NULL)
+    {
+      EVP_PKEY_free ((EVP_PKEY *) session->fresh_pair_rsa_key);
+      session->fresh_pair_rsa_key = NULL;
+    }
+}
+
+#ifdef VALIDITY0088_RESEARCH
 /* ===========================================================================
  * Synaptics TLV envelope walker (§"TLV decoder")
  *
@@ -219,24 +193,6 @@ synaptics_tlv_find (const guint8 *body, gsize body_len,
       off = record_end;
     }
   return FALSE;
-}
-
-/* Free any fresh-pair material attached to a session. Safe to call on a
- * session that never received fresh-pair tags (everything stays NULL). */
-void
-validity_session_clear_fresh_pair (ValiditySession *session)
-{
-  if (session == NULL)
-    return;
-  g_clear_pointer (&session->fresh_pair_cert_body, g_free);
-  session->fresh_pair_cert_body_len = 0;
-  g_clear_pointer (&session->fresh_pair_rsa_blob, g_free);
-  session->fresh_pair_rsa_blob_len = 0;
-  if (session->fresh_pair_rsa_key != NULL)
-    {
-      EVP_PKEY_free ((EVP_PKEY *) session->fresh_pair_rsa_key);
-      session->fresh_pair_rsa_key = NULL;
-    }
 }
 
 /* Forward-declared so dispatch_server_hello_phase can use it without
@@ -421,11 +377,12 @@ dispatch_server_hello_phase (guint8 hs_type,
                              gpointer user_data, GError **error)
 {
   ServerHelloPhaseCtx *ctx = user_data;
-  char label[64];
-
-  g_snprintf (label, sizeof (label),
-              "HASH_UPDATE server hs_type=0x%02x", hs_type);
-  debug_handshake_hash_update (ctx->session, label, transcript, transcript_len);
+  if (!validity_handshake_hash_update (ctx->session, transcript, transcript_len))
+    {
+      g_set_error_literal (error, G_IO_ERROR, G_IO_ERROR_FAILED,
+                           "TLS transcript operation failed");
+      return FALSE;
+    }
 
   switch (hs_type)
     {
@@ -641,6 +598,8 @@ cleanup:
   return pkey;
 }
 
+#endif /* VALIDITY0088_RESEARCH */
+
 /* Sign the running handshake hash with an RSA private key using
  * RSA-SHA256 (matches the Synaptics fresh-pair CertificateVerify
  * algorithm per the FUN_1800dbcb0 + BCryptSignHash chain). Returns
@@ -693,85 +652,6 @@ rsa_sha256_sign_handshake_hash (EVP_PKEY     *priv_key,
  * ECDSA signing for CertificateVerify
  * ========================================================================= */
 
-static EVP_PKEY *
-load_cached_host_keypair (GError **error)
-{
-  EVP_PKEY *pkey = NULL;
-  EVP_PKEY_CTX *ctx = NULL;
-  BIGNUM *priv_bn = NULL;
-  unsigned char priv_native[VALIDITY_ECC_COORD_LEN];
-  OSSL_PARAM params[3] = {0};
-
-  /* Prefer the on-disk pairing-storage keypair when it is PAIRED with
-   * an on-disk cert blob. Both must be present together so the cert's
-   * embedded pubkey matches the keypair's private scalar (otherwise a
-   * stale random on-disk keypair could end up signing CertificateVerify
-   * against the hardcoded cert's pubkey - signature mismatch, handshake
-   * dies). The bootstrap helper in validity-pairing.c keeps these two
-   * in sync. */
-  if (validity_pairing_has_cert_blob ())
-    {
-      GError *load_err = NULL;
-      EVP_PKEY *from_disk = validity_pairing_load_host_keypair (&load_err);
-      if (from_disk != NULL)
-        {
-          fp_dbg ("using on-disk host keypair (paired with on-disk cert)");
-          return from_disk;
-        }
-      fp_dbg ("on-disk cert present but keypair load failed (%s); "
-              "falling back to baked-in scalar",
-              load_err ? load_err->message : "absent");
-      g_clear_error (&load_err);
-    }
-  else
-    {
-      fp_dbg ("no on-disk cert blob; using baked-in scalar to keep "
-              "cert + keypair consistent");
-    }
-
-  ctx = EVP_PKEY_CTX_new_from_name (NULL, "EC", NULL);
-  if (ctx == NULL || EVP_PKEY_fromdata_init (ctx) <= 0)
-    {
-      g_set_error (error, G_IO_ERROR, G_IO_ERROR_FAILED,
-                   "EVP_PKEY_CTX_new_from_name(EC) failed: %s",
-                   ERR_error_string (ERR_get_error (), NULL));
-      goto cleanup;
-    }
-
-  priv_bn = BN_bin2bn (validity_cached_host_private_key,
-                       VALIDITY_ECC_COORD_LEN, NULL);
-  if (priv_bn == NULL
-      || BN_bn2nativepad (priv_bn, priv_native,
-                          VALIDITY_ECC_COORD_LEN) != VALIDITY_ECC_COORD_LEN)
-    {
-      g_set_error_literal (error, G_IO_ERROR, G_IO_ERROR_FAILED,
-                           "failed to import cached host private scalar");
-      goto cleanup;
-    }
-
-  params[0] = OSSL_PARAM_construct_utf8_string (
-      OSSL_PKEY_PARAM_GROUP_NAME, (char *) "prime256v1", 0);
-  params[1] = OSSL_PARAM_construct_BN (
-      OSSL_PKEY_PARAM_PRIV_KEY, priv_native, VALIDITY_ECC_COORD_LEN);
-  params[2] = OSSL_PARAM_construct_end ();
-
-  if (EVP_PKEY_fromdata (ctx, &pkey, EVP_PKEY_KEYPAIR, params) <= 0)
-    {
-      g_set_error (error, G_IO_ERROR, G_IO_ERROR_FAILED,
-                   "EVP_PKEY_fromdata(cached host key) failed: %s",
-                   ERR_error_string (ERR_get_error (), NULL));
-      pkey = NULL;
-      goto cleanup;
-    }
-
-cleanup:
-  if (priv_bn != NULL)
-    BN_free (priv_bn);
-  EVP_PKEY_CTX_free (ctx);
-  memset (priv_native, 0, sizeof (priv_native));
-  return pkey;
-}
-
 /* Sign the running handshake hash with the host's persistent P-256
  * private key. Returns a malloc'd DER ECDSA-Sig-Value; caller frees. */
 static guint8 *
@@ -780,8 +660,6 @@ ecdsa_sign_handshake_hash (EVP_PKEY     *priv_key,
                            gsize        *out_sig_len,
                            GError      **error)
 {
-  debug_hex ("ECDSA_SIGN input transcript_sha256", hs_hash, 32);
-
   /* Use the "prehashed" path: feed in the 32-byte SHA-256 directly. */
   EVP_PKEY_CTX *ctx = EVP_PKEY_CTX_new (priv_key, NULL);
   if (ctx == NULL || EVP_PKEY_sign_init (ctx) <= 0)
@@ -818,7 +696,6 @@ ecdsa_sign_handshake_hash (EVP_PKEY     *priv_key,
     }
   EVP_PKEY_CTX_free (ctx);
   *out_sig_len = sig_len;
-  debug_hex ("ECDSA_SIGN output der", sig, sig_len);
   return sig;
 }
 
@@ -829,7 +706,194 @@ ecdsa_sign_handshake_hash (EVP_PKEY     *priv_key,
  * ========================================================================= */
 
 static guint8 *
-build_client_second_message (FpDevice         *dev,
+build_client_second_message (ValiditySession *session,
+                             const guint8 *cert_body_ptr, gsize cert_body_len,
+                             EVP_PKEY *signing_key, gboolean rsa_sign,
+                             gsize *out_len, GError **error)
+{
+  gsize cert_msg_len;
+  g_autofree guint8 *cert_msg =
+      wrap_handshake_message (VALIDITY_HS_CERTIFICATE,
+                              cert_body_ptr, cert_body_len, &cert_msg_len);
+
+  /* (b) ClientKeyExchange body — 0x04 || ephemeral_pub_x || ephemeral_pub_y. */
+  guint8 cke_body[65];
+  cke_body[0] = 0x04;
+  memcpy (cke_body + 1,  session->ephemeral_pub_x, 32);
+  memcpy (cke_body + 33, session->ephemeral_pub_y, 32);
+  gsize cke_msg_len;
+  g_autofree guint8 *cke_msg =
+      wrap_handshake_message (VALIDITY_HS_CLIENT_KEY_EXCHANGE,
+                              cke_body, sizeof (cke_body), &cke_msg_len);
+
+  /* Update the handshake hash with Certificate and CKE BEFORE signing,
+   * since CertificateVerify covers them. */
+  if (!validity_handshake_hash_update (session, cert_msg, cert_msg_len))
+    {
+      g_set_error_literal (error, G_IO_ERROR, G_IO_ERROR_FAILED,
+                           "TLS transcript operation failed");
+      return NULL;
+    }
+  if (!validity_handshake_hash_update (session, cke_msg, cke_msg_len))
+    {
+      g_set_error_literal (error, G_IO_ERROR, G_IO_ERROR_FAILED,
+                           "TLS transcript operation failed");
+      return NULL;
+    }
+
+  /* (c) CertificateVerify body — bare signature over the running
+   * handshake hash. Two algorithms depending on the session state:
+   *
+   * FRESH-PAIR (session->fresh_pair_rsa_key != NULL): sign with
+   *   RSA-SHA256 using the key imported from the server's tag-4
+   *   "VIRP" blob. Wire format is the bare PKCS#1 v1.5 signature
+   *   (same Synaptics deviation as the ECDSA path: no
+   *   SignatureAndHashAlgorithm prefix, no 2-byte length).
+   *
+   * PAIRED (default): sign with ECDSA-SHA256 using the host's
+   *   persistent P-256 private key, wire-encoded as a bare DER
+   *   ECDSA-Sig-Value.
+   *
+   * `validity_handshake_hash_finish` snapshots via EVP_MD_CTX_copy_ex
+   * so subsequent `update`s still extend the same running hash —
+   * exactly what TLS wants for Finished too. */
+  guint8 hs_hash[32];
+  if (!validity_handshake_hash_finish (session, hs_hash))
+    {
+      g_set_error_literal (error, G_IO_ERROR, G_IO_ERROR_FAILED,
+                           "TLS transcript operation failed");
+      return NULL;
+    }
+  gsize cv_sig_len = 0;
+  g_autofree guint8 *cv_sig = NULL;
+  if (rsa_sign)
+    {
+      fp_dbg ("CertificateVerify: signing with RSA-SHA256 (fresh-pair)");
+      cv_sig = rsa_sha256_sign_handshake_hash (
+          signing_key,
+          hs_hash, &cv_sig_len, error);
+    }
+  else
+    {
+      cv_sig = ecdsa_sign_handshake_hash (signing_key, hs_hash,
+                                          &cv_sig_len, error);
+    }
+  if (cv_sig == NULL) return NULL;
+  gsize cv_msg_len;
+  g_autofree guint8 *cv_msg =
+      wrap_handshake_message (VALIDITY_HS_CERTIFICATE_VERIFY,
+                              cv_sig, cv_sig_len, &cv_msg_len);
+  if (!validity_handshake_hash_update (session, cv_msg, cv_msg_len))
+    {
+      g_set_error_literal (error, G_IO_ERROR, G_IO_ERROR_FAILED,
+                           "TLS transcript operation failed");
+      return NULL;
+    }
+
+
+  /* ----- Bundle (a)+(b)+(c) into one handshake record ----- */
+  gsize messages_len = cert_msg_len + cke_msg_len + cv_msg_len;
+  g_autofree guint8 *messages = g_malloc (messages_len);
+  memcpy (messages,                                 cert_msg, cert_msg_len);
+  memcpy (messages + cert_msg_len,                  cke_msg,  cke_msg_len);
+  memcpy (messages + cert_msg_len + cke_msg_len,    cv_msg,   cv_msg_len);
+
+  gsize hs_record_len;
+  g_autofree guint8 *hs_record =
+      wrap_handshake_record (messages, messages_len, &hs_record_len);
+
+  /* ----- ChangeCipherSpec + Finished -----
+   * The wire captures in and show a plaintext CCS record
+   * followed by an encrypted handshake Finished record:
+   *   14 03 03 00 01 01
+   *   16 03 03 00 50 [IV + AES-CBC(Finished || MAC || padding)]
+   *
+   * Some later notes interpreted FUN_180078100 as a single combined
+   * encrypted CCS+Finished record, but that leaves the device in cleartext
+   * mode and it responds with plaintext fatal illegal_parameter(47). */
+
+  /* Compute verify_data over the current handshake hash. */
+  guint8 hs_hash_fin[32];
+  if (!validity_handshake_hash_finish (session, hs_hash_fin))
+    {
+      g_set_error_literal (error, G_IO_ERROR, G_IO_ERROR_FAILED,
+                           "TLS transcript operation failed");
+      return NULL;
+    }
+  guint8 verify_data[VALIDITY_VERIFY_DATA_LEN];
+  if (!validity_tls12_prf (session->master_secret, VALIDITY_MASTER_SECRET_LEN,
+                           (const guint8 *) "client finished", 15,
+                           hs_hash_fin, 32,
+                           verify_data, VALIDITY_VERIFY_DATA_LEN))
+    {
+      g_set_error_literal (error, G_IO_ERROR, G_IO_ERROR_FAILED,
+                           "PRF(client finished) failed");
+      return NULL;
+    }
+
+  guint8 ccs_record[6] = {
+    VALIDITY_CT_CHANGE_CIPHER_SPEC, 0x03, 0x03, 0x00, 0x01, 0x01
+  };
+
+  /* Build the Finished plaintext: [0x14][0x00 0x00 0x0c][verify_data:12]. */
+  guint8 finished_plaintext[HS_HEADER_LEN + VALIDITY_VERIFY_DATA_LEN];
+  finished_plaintext[0] = VALIDITY_HS_FINISHED;
+  finished_plaintext[1] = 0;
+  finished_plaintext[2] = 0;
+  finished_plaintext[3] = VALIDITY_VERIFY_DATA_LEN;
+  memcpy (finished_plaintext + HS_HEADER_LEN, verify_data,
+          VALIDITY_VERIFY_DATA_LEN);
+
+  /* SYNAPTICS DEVIATION: the server's
+   * verify_data is computed over the handshake transcript EXCLUDING
+   * the client's Finished message. RFC 5246 §7.4.9 says to include
+   * it; Synaptics does NOT. So we do NOT add finished_plaintext to
+   * the running hash here. Don't "fix" this to match RFC — server
+   * Finished verification breaks. */
+
+  session->cipher_active = TRUE;
+
+  gsize finished_ct_len = 0;
+  g_autofree guint8 *finished_record =
+      validity_encrypt_record (session, VALIDITY_CT_HANDSHAKE,
+                               finished_plaintext, sizeof (finished_plaintext),
+                               &finished_ct_len);
+  OPENSSL_cleanse (verify_data, sizeof (verify_data));
+  OPENSSL_cleanse (finished_plaintext, sizeof (finished_plaintext));
+  if (finished_record == NULL)
+    {
+      g_set_error_literal (error, G_IO_ERROR, G_IO_ERROR_FAILED,
+                           "validity_encrypt_record(Finished) failed");
+      return NULL;
+    }
+
+  /* ----- Single prefix + all records concatenated. */
+  gsize total = sizeof (validity_client_handshake_prefix)
+              + hs_record_len
+              + sizeof (ccs_record)
+              + finished_ct_len;
+  guint8 *out = g_malloc (total);
+  gsize p = 0;
+  memcpy (out + p, validity_client_handshake_prefix,
+          sizeof (validity_client_handshake_prefix));
+  p += sizeof (validity_client_handshake_prefix);
+  memcpy (out + p, hs_record, hs_record_len); p += hs_record_len;
+  memcpy (out + p, ccs_record, sizeof (ccs_record)); p += sizeof (ccs_record);
+  memcpy (out + p, finished_record, finished_ct_len); p += finished_ct_len;
+  g_assert_cmpuint (p, ==, total);
+  *out_len = total;
+  return out;
+}
+
+#ifdef VALIDITY0088_RESEARCH
+static EVP_PKEY *
+load_cached_host_keypair (GError **error)
+{
+  return validity_pairing_load_host_keypair (error);
+}
+
+static guint8 *
+select_client_second_message (FpDevice         *dev,
                              ValiditySession  *session,
                              EVP_PKEY         *host_keypair,
                              gsize            *out_len,
@@ -849,8 +913,8 @@ build_client_second_message (FpDevice         *dev,
    *   device sent.
    *
    * PAIRED (default): replay the cached TLV tag 3 blob from disk
-   *   (acquired via opcode 0x4f during initial pairing), falling back
-   *   to the baked-in blob in validity-pubkeys.c.
+   *   (acquired via opcode 0x4f during initial pairing). Missing or
+   *   malformed disk contents refuse the second flight.
    *
    * Layout of the 192 B paired cert_body:
    *   +0..2: certificate_list length  (00 00 b8)
@@ -886,190 +950,67 @@ build_client_second_message (FpDevice         *dev,
     }
   else
     {
-      GError *load_err = NULL;
       /* Build the TLS framing (certificate_list + single-cert length) */
       cert_body_paired[0] = 0x00; cert_body_paired[1] = 0x00; cert_body_paired[2] = 0xb8;
       cert_body_paired[3] = 0x00; cert_body_paired[4] = 0x00; cert_body_paired[5] = 0xb8;
       cert_body_paired[6] = session->client_random[4];
       cert_body_paired[7] = session->client_random[5];
 
-      if (!validity_pairing_load_cert_blob (cert_body_paired + 8, &load_err))
-        {
-          fp_dbg ("no cached cert blob on disk — using hardcoded fallback: %s",
-                  load_err ? load_err->message : "");
-          g_clear_error (&load_err);
-          memcpy (cert_body_paired, validity_cached_client_cert_body,
-                  sizeof (cert_body_paired));
-          /* The hardcoded blob includes its own framing at +0..+7, so after
-           * memcpy we need to re-patch the session bytes at +6..+7 */
-          cert_body_paired[6] = session->client_random[4];
-          cert_body_paired[7] = session->client_random[5];
-        }
-      else
-        {
-          fp_dbg ("using cached cert blob from disk");
-        }
+      if (!validity_pairing_load_cert_blob (cert_body_paired + 8, error))
+        return NULL;
       cert_body_ptr = cert_body_paired;
       cert_body_len = sizeof (cert_body_paired);
     }
 
-  gsize cert_msg_len;
-  g_autofree guint8 *cert_msg =
-      wrap_handshake_message (VALIDITY_HS_CERTIFICATE,
-                              cert_body_ptr, cert_body_len, &cert_msg_len);
+  return build_client_second_message (session, cert_body_ptr, cert_body_len,
+                                      session->fresh_pair_rsa_key != NULL
+                                        ? session->fresh_pair_rsa_key : host_keypair,
+                                      session->fresh_pair_rsa_key != NULL,
+                                      out_len, error);
+}
 
-  /* (b) ClientKeyExchange body — 0x04 || ephemeral_pub_x || ephemeral_pub_y. */
-  guint8 cke_body[65];
-  cke_body[0] = 0x04;
-  memcpy (cke_body + 1,  session->ephemeral_pub_x, 32);
-  memcpy (cke_body + 33, session->ephemeral_pub_y, 32);
-  gsize cke_msg_len;
-  g_autofree guint8 *cke_msg =
-      wrap_handshake_message (VALIDITY_HS_CLIENT_KEY_EXCHANGE,
-                              cke_body, sizeof (cke_body), &cke_msg_len);
+#endif /* VALIDITY0088_RESEARCH */
 
-  /* Update the handshake hash with Certificate and CKE BEFORE signing,
-   * since CertificateVerify covers them. */
-  debug_handshake_hash_update (session, "HASH_UPDATE client Certificate",
-                               cert_msg, cert_msg_len);
-  debug_handshake_hash_update (session, "HASH_UPDATE client ClientKeyExchange",
-                               cke_msg, cke_msg_len);
+static gboolean
+tls_handshake_invalid (GError **error)
+{
+  g_set_error_literal (error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA,
+                       "unsupported TLS framing or peer authentication");
+  return FALSE;
+}
 
-  /* (c) CertificateVerify body — bare signature over the running
-   * handshake hash. Two algorithms depending on the session state:
-   *
-   * FRESH-PAIR (session->fresh_pair_rsa_key != NULL): sign with
-   *   RSA-SHA256 using the key imported from the server's tag-4
-   *   "VIRP" blob. Wire format is the bare PKCS#1 v1.5 signature
-   *   (same Synaptics deviation as the ECDSA path: no
-   *   SignatureAndHashAlgorithm prefix, no 2-byte length).
-   *
-   * PAIRED (default): sign with ECDSA-SHA256 using the host's
-   *   persistent P-256 private key, wire-encoded as a bare DER
-   *   ECDSA-Sig-Value.
-   *
-   * `validity_handshake_hash_finish` snapshots via EVP_MD_CTX_copy_ex
-   * so subsequent `update`s still extend the same running hash —
-   * exactly what TLS wants for Finished too. */
-  guint8 hs_hash[32];
-  validity_handshake_hash_finish (session, hs_hash);
-  gsize cv_sig_len = 0;
-  g_autofree guint8 *cv_sig = NULL;
-  if (session->fresh_pair_rsa_key != NULL)
+static gboolean
+verify_server_finished (ValiditySession *session, const guint8 *encrypted,
+                         gsize length, GError **error)
+{
+  guint8 hash[32], expected[VALIDITY_VERIFY_DATA_LEN] = {0};
+  gsize plain_size = 0;
+  g_autofree guint8 *plain = validity_decrypt_record (session, VALIDITY_CT_HANDSHAKE,
+                                                    encrypted, length,
+                                                    &plain_size);
+  gboolean authenticated = plain != NULL && plain_size == HS_HEADER_LEN + VALIDITY_VERIFY_DATA_LEN &&
+                           plain[0] == VALIDITY_HS_FINISHED && plain[1] == 0 &&
+                           plain[2] == 0 && plain[3] == VALIDITY_VERIFY_DATA_LEN;
+  if (authenticated)
     {
-      fp_dbg ("CertificateVerify: signing with RSA-SHA256 (fresh-pair)");
-      cv_sig = rsa_sha256_sign_handshake_hash (
-          (EVP_PKEY *) session->fresh_pair_rsa_key,
-          hs_hash, &cv_sig_len, error);
+      /* Synaptics deliberately excludes the client Finished from this hash. */
+      if (!validity_handshake_hash_finish (session, hash) ||
+          !validity_tls12_prf (session->master_secret, VALIDITY_MASTER_SECRET_LEN,
+                               (const guint8 *) "server finished", 15, hash, sizeof hash,
+                               expected, sizeof expected))
+        {
+          OPENSSL_cleanse (hash, sizeof hash);
+          OPENSSL_cleanse (expected, sizeof expected);
+          if (plain) OPENSSL_cleanse (plain, plain_size);
+          g_set_error_literal (error, G_IO_ERROR, G_IO_ERROR_FAILED, "TLS Finished calculation failed");
+          return FALSE;
+        }
+      authenticated = CRYPTO_memcmp (plain + HS_HEADER_LEN, expected, sizeof expected) == 0;
     }
-  else
-    {
-      debug_hex ("CertificateVerify signing host_private_scalar",
-                 validity_cached_host_private_key, VALIDITY_ECC_COORD_LEN);
-      cv_sig = ecdsa_sign_handshake_hash (host_keypair, hs_hash,
-                                          &cv_sig_len, error);
-    }
-  if (cv_sig == NULL) return NULL;
-  gsize cv_msg_len;
-  g_autofree guint8 *cv_msg =
-      wrap_handshake_message (VALIDITY_HS_CERTIFICATE_VERIFY,
-                              cv_sig, cv_sig_len, &cv_msg_len);
-  debug_handshake_hash_update (session, "HASH_UPDATE client CertificateVerify",
-                               cv_msg, cv_msg_len);
-
-
-  /* ----- Bundle (a)+(b)+(c) into one handshake record ----- */
-  gsize messages_len = cert_msg_len + cke_msg_len + cv_msg_len;
-  g_autofree guint8 *messages = g_malloc (messages_len);
-  memcpy (messages,                                 cert_msg, cert_msg_len);
-  memcpy (messages + cert_msg_len,                  cke_msg,  cke_msg_len);
-  memcpy (messages + cert_msg_len + cke_msg_len,    cv_msg,   cv_msg_len);
-
-  gsize hs_record_len;
-  g_autofree guint8 *hs_record =
-      wrap_handshake_record (messages, messages_len, &hs_record_len);
-
-  /* ----- ChangeCipherSpec + Finished -----
-   * The wire captures in and show a plaintext CCS record
-   * followed by an encrypted handshake Finished record:
-   *   14 03 03 00 01 01
-   *   16 03 03 00 50 [IV + AES-CBC(Finished || MAC || padding)]
-   *
-   * Some later notes interpreted FUN_180078100 as a single combined
-   * encrypted CCS+Finished record, but that leaves the device in cleartext
-   * mode and it responds with plaintext fatal illegal_parameter(47). */
-
-  /* Compute verify_data over the current handshake hash. */
-  guint8 hs_hash_fin[32];
-  validity_handshake_hash_finish (session, hs_hash_fin);
-  debug_hex ("Finished input transcript_sha256", hs_hash_fin, 32);
-  guint8 verify_data[VALIDITY_VERIFY_DATA_LEN];
-  if (!validity_tls12_prf (session->master_secret, VALIDITY_MASTER_SECRET_LEN,
-                           (const guint8 *) "client finished", 15,
-                           hs_hash_fin, 32,
-                           verify_data, VALIDITY_VERIFY_DATA_LEN))
-    {
-      g_set_error_literal (error, G_IO_ERROR, G_IO_ERROR_FAILED,
-                           "PRF(client finished) failed");
-      return NULL;
-    }
-
-  guint8 ccs_record[6] = {
-    VALIDITY_CT_CHANGE_CIPHER_SPEC, 0x03, 0x03, 0x00, 0x01, 0x01
-  };
-
-  /* Build the Finished plaintext: [0x14][0x00 0x00 0x0c][verify_data:12]. */
-  guint8 finished_plaintext[HS_HEADER_LEN + VALIDITY_VERIFY_DATA_LEN];
-  finished_plaintext[0] = VALIDITY_HS_FINISHED;
-  finished_plaintext[1] = 0;
-  finished_plaintext[2] = 0;
-  finished_plaintext[3] = VALIDITY_VERIFY_DATA_LEN;
-  memcpy (finished_plaintext + HS_HEADER_LEN, verify_data,
-          VALIDITY_VERIFY_DATA_LEN);
-  debug_hex ("Finished client verify_data", verify_data,
-             VALIDITY_VERIFY_DATA_LEN);
-  debug_hex ("CCS plaintext record", ccs_record, sizeof (ccs_record));
-  debug_hex ("Finished plaintext before encryption",
-             finished_plaintext, sizeof (finished_plaintext));
-
-  /* SYNAPTICS DEVIATION: the server's
-   * verify_data is computed over the handshake transcript EXCLUDING
-   * the client's Finished message. RFC 5246 §7.4.9 says to include
-   * it; Synaptics does NOT. So we do NOT add finished_plaintext to
-   * the running hash here. Don't "fix" this to match RFC — server
-   * Finished verification breaks. */
-
-  session->cipher_active = TRUE;
-
-  gsize finished_ct_len = 0;
-  g_autofree guint8 *finished_record =
-      validity_encrypt_record (session, VALIDITY_CT_HANDSHAKE,
-                               finished_plaintext, sizeof (finished_plaintext),
-                               &finished_ct_len);
-  if (finished_record == NULL)
-    {
-      g_set_error_literal (error, G_IO_ERROR, G_IO_ERROR_FAILED,
-                           "validity_encrypt_record(Finished) failed");
-      return NULL;
-    }
-
-  /* ----- Single prefix + all records concatenated. */
-  gsize total = sizeof (validity_client_handshake_prefix)
-              + hs_record_len
-              + sizeof (ccs_record)
-              + finished_ct_len;
-  guint8 *out = g_malloc (total);
-  gsize p = 0;
-  memcpy (out + p, validity_client_handshake_prefix,
-          sizeof (validity_client_handshake_prefix));
-  p += sizeof (validity_client_handshake_prefix);
-  memcpy (out + p, hs_record, hs_record_len); p += hs_record_len;
-  memcpy (out + p, ccs_record, sizeof (ccs_record)); p += sizeof (ccs_record);
-  memcpy (out + p, finished_record, finished_ct_len); p += finished_ct_len;
-  g_assert_cmpuint (p, ==, total);
-  debug_hex ("OUT second_blob complete", out, total);
-  *out_len = total;
-  return out;
+  OPENSSL_cleanse (hash, sizeof hash);
+  OPENSSL_cleanse (expected, sizeof expected);
+  if (plain) OPENSSL_cleanse (plain, plain_size);
+  return authenticated ? TRUE : tls_handshake_invalid (error);
 }
 
 /* ===========================================================================
@@ -1080,21 +1021,22 @@ build_client_second_message (FpDevice         *dev,
  * data (cipher_active = TRUE in both directions, keys derived,
  * server's Finished verified).
  *
- * STATUS: scaffold-complete. Tested end-to-end against the test vectors
- * for shape, but live device testing (Phase 11) is required to:
- *   (a) confirm the 32-B Certificate signature_trailer format
- *   (b) confirm endianness of ClientKeyExchange X/Y
- *   (c) finalise the transcript-hash carry-forward when verifying
- *       server Finished
- * Specific TODOs are marked inline.
+ * The attached revision 1.54 reader completed this handshake and server
+ * Finished verification during the recorded hardware validation.
  * ========================================================================= */
 
+#ifdef VALIDITY0088_RESEARCH
 gboolean
 validity_run_tls_handshake (FpDevice *dev, ValiditySession *session,
                             GError **error)
 {
   /* 1. Initialise the handshake hash and generate our ECDH ephemeral. */
-  validity_handshake_hash_init (session);
+  if (!validity_handshake_hash_init (session))
+    {
+      g_set_error_literal (error, G_IO_ERROR, G_IO_ERROR_FAILED,
+                           "TLS transcript operation failed");
+      return FALSE;
+    }
   if (!validity_generate_ephemeral_keypair (session))
     {
       g_set_error_literal (error, G_IO_ERROR, G_IO_ERROR_FAILED,
@@ -1117,9 +1059,12 @@ validity_run_tls_handshake (FpDevice *dev, ValiditySession *session,
   /* ClientHello layout: [4-B prefix][5-B record header][handshake msg...] */
   const guint8 *ch_msg = ch_with_prefix + 4 + RECORD_HEADER_LEN;
   gsize ch_msg_len = ch_with_prefix_len - 4 - RECORD_HEADER_LEN;
-  debug_hex ("OUT ClientHello complete", ch_with_prefix, ch_with_prefix_len);
-  debug_handshake_hash_update (session, "HASH_UPDATE client ClientHello",
-                               ch_msg, ch_msg_len);
+  if (!validity_handshake_hash_update (session, ch_msg, ch_msg_len))
+    {
+      g_set_error_literal (error, G_IO_ERROR, G_IO_ERROR_FAILED,
+                           "TLS transcript operation failed");
+      return FALSE;
+    }
 
   GUsbDevice *udev = fpi_device_get_usb_device (dev);
   gsize transferred = 0;
@@ -1128,6 +1073,13 @@ validity_run_tls_handshake (FpDevice *dev, ValiditySession *session,
                                    &transferred,
                                    VALIDITY_USB_SEND_TIMEOUT, NULL, error))
     return FALSE;
+  if (transferred != ch_with_prefix_len)
+    {
+      g_set_error (error, G_IO_ERROR, G_IO_ERROR_FAILED,
+                   "USB OUT extent %zu differs from requested %zu",
+                   transferred, ch_with_prefix_len);
+      return FALSE;
+    }
 
   /* 3. Read the server's first response (ServerHello + CertReq + SHD). */
   g_autofree guint8 *rsp1 = g_malloc (VALIDITY_MAX_RECV_LEN);
@@ -1136,11 +1088,8 @@ validity_run_tls_handshake (FpDevice *dev, ValiditySession *session,
                                    rsp1, VALIDITY_MAX_RECV_LEN, &rsp1_len,
                                    VALIDITY_USB_RECV_TIMEOUT, NULL, error))
     return FALSE;
-  /* DEBUG: dump device's first-blob response so we can spot Certificate
-   * (handshake type 0x0b) if device is in fresh-pair state. */
+  /* Record handshake message types without logging certificate/key bytes. */
   {
-    debug_hex ("IN rsp1 complete", rsp1, rsp1_len);
-    /* Quick walk: enumerate handshake message types in the record */
     if (rsp1_len >= 9 && rsp1[0] == VALIDITY_CT_HANDSHAKE) {
       gsize rec = (rsp1[3] << 8) | rsp1[4];
       gsize p = 5;
@@ -1182,68 +1131,47 @@ validity_run_tls_handshake (FpDevice *dev, ValiditySession *session,
       return FALSE;
     }
 
-  /* 4. Compute pre_master_secret via ECDH against the device's ECDH peer
-   *    pubkey. Prefer the bytes extracted dynamically during the autonomous
-   *    bootstrap (on-disk device-ecdh-pubkey.bin), falling back to the
-   *    baked-in validity_cached_device_ecdh_pubkey_x/_y if not present. */
+  /* 4. Load the paired device's ECDH peer point from disk. Missing or
+   * malformed storage must fail before ECDH or the second-flight OUT. */
   guint8 ecdh_x_buf[VALIDITY_ECC_COORD_LEN];
   guint8 ecdh_y_buf[VALIDITY_ECC_COORD_LEN];
-  const guint8 *ecdh_x = validity_cached_device_ecdh_pubkey_x;
-  const guint8 *ecdh_y = validity_cached_device_ecdh_pubkey_y;
   {
     g_autofree gchar *dir = validity_pairing_get_storage_dir ();
     g_autofree gchar *path = g_build_filename (dir, "device-ecdh-pubkey.bin", NULL);
-    g_autoptr (GError) ferr = NULL;
     g_autofree gchar *contents = NULL;
     gsize len = 0;
-    if (g_file_get_contents (path, &contents, &len, &ferr) && len == 64)
+    if (!g_file_get_contents (path, &contents, &len, error))
       {
-        memcpy (ecdh_x_buf, contents, 32);
-        memcpy (ecdh_y_buf, contents + 32, 32);
-        ecdh_x = ecdh_x_buf;
-        ecdh_y = ecdh_y_buf;
-        fp_dbg ("ECDH: using device pubkey from %s (extracted at fresh-pair)", path);
+        OPENSSL_cleanse (session->ephemeral_priv, sizeof (session->ephemeral_priv));
+        return FALSE;
       }
+    if (len != 64)
+      {
+        OPENSSL_cleanse (session->ephemeral_priv, sizeof (session->ephemeral_priv));
+        g_set_error (error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA,
+                     "%s: expected 64 B, got %zu", path, len);
+        return FALSE;
+      }
+    memcpy (ecdh_x_buf, contents, 32);
+    memcpy (ecdh_y_buf, contents + 32, 32);
   }
 
   gsize pms_len = 0;
   g_autofree guint8 *pms = validity_ecdh_p256 (session->ephemeral_priv,
-                                               ecdh_x, ecdh_y,
+                                               ecdh_x_buf, ecdh_y_buf,
                                                &pms_len);
+  OPENSSL_cleanse (session->ephemeral_priv, sizeof (session->ephemeral_priv));
   if (pms == NULL || pms_len != 32)
     {
+      if (pms) OPENSSL_cleanse (pms, pms_len);
       g_set_error_literal (error, G_IO_ERROR, G_IO_ERROR_FAILED,
                            "ECDH(host_ephemeral, cached_device_ECDH_pub) failed");
       return FALSE;
     }
-#ifdef VALIDITY_TRACE_HANDSHAKE
-  fp_dbg ("ECDH DEBUG:");
-  fp_dbg ("  CR:  %02x%02x%02x%02x%02x%02x%02x%02x...",
-          session->client_random[0], session->client_random[1], session->client_random[2],
-          session->client_random[3], session->client_random[4], session->client_random[5],
-          session->client_random[6], session->client_random[7]);
-  fp_dbg ("  SR:  %02x%02x%02x%02x%02x%02x%02x%02x...",
-          session->server_random[0], session->server_random[1], session->server_random[2],
-          session->server_random[3], session->server_random[4], session->server_random[5],
-          session->server_random[6], session->server_random[7]);
-  fp_dbg ("  EPH: %02x%02x%02x%02x... (our X)",
-          session->ephemeral_pub_x[0], session->ephemeral_pub_x[1],
-          session->ephemeral_pub_x[2], session->ephemeral_pub_x[3]);
-  debug_hex ("  cached device ECDH pub X",
-             validity_cached_device_ecdh_pubkey_x, VALIDITY_ECC_COORD_LEN);
-  debug_hex ("  cached device ECDH pub Y",
-             validity_cached_device_ecdh_pubkey_y, VALIDITY_ECC_COORD_LEN);
-  debug_hex ("  ephemeral private scalar", session->ephemeral_priv,
-             VALIDITY_ECC_COORD_LEN);
-  debug_hex ("  ephemeral public X", session->ephemeral_pub_x,
-             VALIDITY_ECC_COORD_LEN);
-  debug_hex ("  ephemeral public Y", session->ephemeral_pub_y,
-             VALIDITY_ECC_COORD_LEN);
-  debug_hex ("  PMS", pms, pms_len);
-#endif
-
   /* 5. Derive master_secret + key_block + 4 session keys. */
-  if (!validity_derive_session_keys (session, pms, pms_len))
+  gboolean derived = validity_derive_session_keys (session, pms, pms_len);
+  OPENSSL_cleanse (pms, pms_len);
+  if (!derived)
     {
       g_set_error_literal (error, G_IO_ERROR, G_IO_ERROR_FAILED,
                            "validity_derive_session_keys failed");
@@ -1259,7 +1187,7 @@ validity_run_tls_handshake (FpDevice *dev, ValiditySession *session,
   /* 7. Build the second-direction blob (Cert + CKE + CV + CCS + Finished). */
   gsize second_len = 0;
   g_autofree guint8 *second =
-      build_client_second_message (dev, session, host_keypair,
+      select_client_second_message (dev, session, host_keypair,
                                    &second_len, error);
   EVP_PKEY_free (host_keypair);
   if (second == NULL) return FALSE;
@@ -1269,17 +1197,21 @@ validity_run_tls_handshake (FpDevice *dev, ValiditySession *session,
                                    second, second_len, &transferred,
                                    VALIDITY_USB_SEND_TIMEOUT, NULL, error))
     return FALSE;
+  if (transferred != second_len)
+    {
+      g_set_error (error, G_IO_ERROR, G_IO_ERROR_FAILED,
+                   "USB OUT extent %zu differs from requested %zu",
+                   transferred, second_len);
+      return FALSE;
+    }
 
-  /* 9. Read server CCS + Finished. Decrypt + verify Finished's verify_data.
-   *    TODO: implement full server Finished verification — currently
-   *    we accept any decrypt-successful Finished and trust it. */
+  /* 9. Read server CCS + Finished, then verify its MAC and verify_data. */
   g_autofree guint8 *rsp2 = g_malloc (VALIDITY_MAX_RECV_LEN);
   gsize rsp2_len = 0;
   if (!g_usb_device_bulk_transfer (udev, VALIDITY_EP_CMD_IN,
                                    rsp2, VALIDITY_MAX_RECV_LEN, &rsp2_len,
                                    VALIDITY_USB_RECV_TIMEOUT, NULL, error))
     return FALSE;
-  debug_hex ("IN rsp2 complete", rsp2, rsp2_len);
   /* If the first record is a TLS Alert, parse it. WARNING-level
    * alerts (level=1) per RFC 5246 do NOT terminate the connection;
    * we log and try to keep reading for the expected CCS+Finished. */
@@ -1364,62 +1296,260 @@ validity_run_tls_handshake (FpDevice *dev, ValiditySession *session,
       return FALSE;
     }
 
-  gsize fin_plain_len = 0;
-  g_autofree guint8 *fin_plain =
-      validity_decrypt_record (session, VALIDITY_CT_HANDSHAKE,
-                               fin_rec + RECORD_HEADER_LEN, fin_body_len,
-                               &fin_plain_len);
-  if (fin_plain == NULL)
-    {
-      g_set_error_literal (error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA,
-                           "server Finished decrypt/MAC verify failed");
-      return FALSE;
-    }
-  if (fin_plain_len != HS_HEADER_LEN + VALIDITY_VERIFY_DATA_LEN
-      || fin_plain[0] != VALIDITY_HS_FINISHED
-      || fin_plain[1] != 0 || fin_plain[2] != 0
-      || fin_plain[3] != VALIDITY_VERIFY_DATA_LEN)
-    {
-      g_set_error (error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA,
-                   "server Finished body malformed: len=%zu type=0x%02x",
-                   fin_plain_len, fin_plain[0]);
-      return FALSE;
-    }
+  if (!verify_server_finished (session, fin_rec + RECORD_HEADER_LEN, fin_body_len, error))
+    return FALSE;
+  fp_dbg ("handshake: server Finished verified");
+  return TRUE;
+}
 
-  /* Compute expected verify_data = PRF(MS, "server finished", SHA256(transcript))[0..11]
-   * Transcript for server Finished INCLUDES our client Finished (which we
-   * already added to the running hash inside build_client_second_message). */
-  guint8 hs_hash_srv[32];
-  validity_handshake_hash_finish (session, hs_hash_srv);
-  guint8 expected_verify_data[VALIDITY_VERIFY_DATA_LEN];
-  if (!validity_tls12_prf (session->master_secret, VALIDITY_MASTER_SECRET_LEN,
-                           (const guint8 *) "server finished", 15,
-                           hs_hash_srv, 32,
-                           expected_verify_data, VALIDITY_VERIFY_DATA_LEN))
+#endif /* VALIDITY0088_RESEARCH */
+
+/* Strict cached-session child. All borrowed inputs survive until RELEASE;
+ * never advance the parent while a transfer or operation-owned state survives. */
+typedef struct
+{
+  const ValidityPairingSnapshot *snapshot;
+  ValiditySession *destination;
+  FpiSsm **active_child;
+  GCancellable *cancellable;
+  ValiditySession staged;
+  gboolean verified;
+} ValidityStrictTls;
+
+enum { STRICT_OUT_HELLO, STRICT_IN_HELLO, STRICT_OUT_FINISHED,
+       STRICT_IN_FINISHED, STRICT_RELEASE, STRICT_NUM_STATES };
+
+static void
+strict_tls_free (gpointer data)
+{
+  ValidityStrictTls *operation = data;
+  validity_session_clear (&operation->staged);
+  g_clear_object (&operation->cancellable);
+  OPENSSL_cleanse (operation, sizeof (*operation));
+  g_free (operation);
+}
+
+
+static gboolean
+strict_server_hello (ValiditySession *session, const guint8 *data, gsize size,
+                     GError **error)
+{
+  const guint8 types[] = {VALIDITY_HS_SERVER_HELLO, 0x0d, 0x0e};
+  const guint8 request[] = {1, 0x40, 0, 0};
+  gsize off = RECORD_HEADER_LEN;
+  if (size < RECORD_HEADER_LEN || data[0] != VALIDITY_CT_HANDSHAKE ||
+      data[1] != 3 || data[2] != 3 ||
+      RECORD_HEADER_LEN + (gsize) ((data[3] << 8) | data[4]) != size)
+    return tls_handshake_invalid (error);
+  for (guint i = 0; i < G_N_ELEMENTS (types); i++)
     {
-      g_set_error_literal (error, G_IO_ERROR, G_IO_ERROR_FAILED,
-                           "PRF(server finished) failed");
+      if (size - off < HS_HEADER_LEN || data[off] != types[i])
+        return tls_handshake_invalid (error);
+      gsize length = ((gsize) data[off + 1] << 16) |
+                     ((gsize) data[off + 2] << 8) | data[off + 3];
+      const guint8 *body = data + off + HS_HEADER_LEN;
+      if (length > size - off - HS_HEADER_LEN)
+        return tls_handshake_invalid (error);
+      if (i == 0)
+        {
+          guint16 suite;
+          if (length < 38 || body[34] > 32 || length != 38 + (gsize) body[34])
+            return tls_handshake_invalid (error);
+          if (!parse_server_hello (body, length, session->server_random, &suite, error))
+            return FALSE;
+          if (suite != VALIDITY_CIPHER_SUITE)
+            return tls_handshake_invalid (error);
+        }
+      else if (i == 1 && (length != sizeof request || memcmp (body, request, sizeof request)))
+        return tls_handshake_invalid (error);
+      else if (i == 2 && length != 0)
+        return tls_handshake_invalid (error);
+      off += HS_HEADER_LEN + length;
+    }
+  if (off != size)
+    return tls_handshake_invalid (error);
+  if (!validity_handshake_hash_update (session, data + RECORD_HEADER_LEN,
+                                        size - RECORD_HEADER_LEN))
+    {
+      g_set_error_literal (error, G_IO_ERROR, G_IO_ERROR_FAILED, "TLS transcript failed");
       return FALSE;
     }
+  return TRUE;
+}
 
-  if (memcmp (fin_plain + HS_HEADER_LEN, expected_verify_data,
-              VALIDITY_VERIFY_DATA_LEN) != 0)
+static gboolean
+strict_server_finished (ValiditySession *session, const guint8 *data, gsize size,
+                        GError **error)
+{
+  const guint8 ccs[] = {0x14, 3, 3, 0, 1, 1};
+  if (size < sizeof ccs + RECORD_HEADER_LEN || memcmp (data, ccs, sizeof ccs))
+    return tls_handshake_invalid (error);
+  const guint8 *record = data + sizeof ccs;
+  gsize length = (record[3] << 8) | record[4];
+  if (record[0] != VALIDITY_CT_HANDSHAKE || record[1] != 3 || record[2] != 3 ||
+      sizeof ccs + RECORD_HEADER_LEN + length != size)
+    return tls_handshake_invalid (error);
+  return verify_server_finished (session, record + RECORD_HEADER_LEN, length, error);
+}
+
+static void
+strict_tls_transfer_cb (FpiUsbTransfer *transfer, FpDevice *device,
+                        gpointer data, GError *error)
+{
+  FpiSsm *ssm = data;
+  ValidityStrictTls *operation = fpi_ssm_get_data (ssm);
+  int state = fpi_ssm_get_cur_state (ssm);
+  (void) device;
+  if (error == NULL && g_cancellable_is_cancelled (operation->cancellable))
+    error = g_error_new_literal (G_IO_ERROR, G_IO_ERROR_CANCELLED, "cached TLS cancelled");
+  if (error == NULL &&
+      (transfer->actual_length <= 0 || transfer->actual_length > transfer->length ||
+       ((state == STRICT_OUT_HELLO || state == STRICT_OUT_FINISHED) &&
+        transfer->actual_length != transfer->length)))
+    error = g_error_new_literal (G_IO_ERROR, G_IO_ERROR_INVALID_DATA, "invalid cached TLS transfer extent");
+  if (error == NULL && state == STRICT_IN_HELLO)
+    strict_server_hello (&operation->staged, transfer->buffer, transfer->actual_length, &error);
+  if (error == NULL && state == STRICT_IN_FINISHED)
+    operation->verified = strict_server_finished (&operation->staged, transfer->buffer,
+                                                 transfer->actual_length, &error);
+  if (error != NULL)
+    fpi_ssm_mark_failed (ssm, error);
+  else
+    fpi_ssm_next_state (ssm);
+}
+
+static void
+strict_tls_run_state (FpiSsm *ssm, FpDevice *device)
+{
+  ValidityStrictTls *operation = fpi_ssm_get_data (ssm);
+  ValiditySession *session = &operation->staged;
+  int state = fpi_ssm_get_cur_state (ssm);
+  GError *error = NULL;
+  g_autofree guint8 *packet = NULL;
+  gsize length = 0;
+  if (state == STRICT_RELEASE)
     {
-      const guint8 *g = fin_plain + HS_HEADER_LEN;
-      const guint8 *e = expected_verify_data;
-      fp_dbg ("server Finished GOT      = %02x%02x%02x%02x %02x%02x%02x%02x %02x%02x%02x%02x",
-              g[0],g[1],g[2],g[3], g[4],g[5],g[6],g[7], g[8],g[9],g[10],g[11]);
-      fp_dbg ("server Finished EXPECTED = %02x%02x%02x%02x %02x%02x%02x%02x %02x%02x%02x%02x",
-              e[0],e[1],e[2],e[3], e[4],e[5],e[6],e[7], e[8],e[9],e[10],e[11]);
-      fp_dbg ("server transcript SHA256 = %02x%02x%02x%02x...",
-              hs_hash_srv[0], hs_hash_srv[1], hs_hash_srv[2], hs_hash_srv[3]);
-      g_set_error_literal (error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA,
-                           "server Finished verify_data mismatch — "
-                           "session keys diverged from device OR transcript "
-                           "hash doesn't include client Finished as RFC dictates");
+      if (fpi_ssm_get_error (ssm) == NULL)
+        {
+          if (g_cancellable_is_cancelled (operation->cancellable))
+            error = g_error_new_literal (G_IO_ERROR, G_IO_ERROR_CANCELLED, "cached TLS cancelled");
+          else if (!operation->verified)
+            error = g_error_new_literal (G_IO_ERROR, G_IO_ERROR_FAILED, "cached TLS incomplete");
+          else
+            {
+              *operation->destination = *session;
+              memset (session, 0, sizeof (*session));
+            }
+        }
+      *operation->active_child = NULL;
+      /* start_subsm calls the parent synchronously, before child destruction. */
+      fpi_ssm_set_data (ssm, NULL, NULL);
+      if (error) fpi_ssm_mark_failed (ssm, error);
+      else fpi_ssm_next_state (ssm);
+      return;
+    }
+  if (g_cancellable_is_cancelled (operation->cancellable))
+    {
+      fpi_ssm_mark_failed (ssm, g_error_new_literal (G_IO_ERROR, G_IO_ERROR_CANCELLED,
+                                                   "cached TLS cancelled"));
+      return;
+    }
+  if (state == STRICT_OUT_HELLO)
+    {
+      if (validity_handshake_hash_init (session) && validity_generate_ephemeral_keypair (session))
+        packet = validity_build_client_hello (session, &length);
+      if (packet == NULL || length < 9 ||
+          !validity_handshake_hash_update (session, packet + 9, length - 9))
+        error = g_error_new_literal (G_IO_ERROR, G_IO_ERROR_FAILED, "cached TLS ClientHello failed");
+    }
+  else if (state == STRICT_OUT_FINISHED)
+    {
+      ValidityPairingSnapshotView view = validity_pairing_snapshot_get_view (operation->snapshot);
+      gsize secret_size = 0;
+      g_autofree guint8 *secret = validity_ecdh_p256 (session->ephemeral_priv,
+          view.device_pubkey, view.device_pubkey + 32, &secret_size);
+      OPENSSL_cleanse (session->ephemeral_priv, sizeof session->ephemeral_priv);
+      gboolean derived = secret != NULL && secret_size == 32 &&
+                         validity_derive_session_keys (session, secret, secret_size);
+      if (secret) OPENSSL_cleanse (secret, secret_size);
+      if (!derived)
+        error = g_error_new_literal (G_IO_ERROR, G_IO_ERROR_FAILED, "cached TLS key derivation failed");
+      else
+        {
+          guint8 cert[VALIDITY_CLIENT_CERT_LEN] = {0, 0, 0xb8, 0, 0, 0xb8};
+          cert[6] = session->client_random[4];
+          cert[7] = session->client_random[5];
+          memcpy (cert + 8, view.cert_blob, 184);
+          packet = build_client_second_message (session, cert, sizeof cert,
+                                                view.host_key, FALSE, &length, &error);
+        }
+    }
+  if (error != NULL)
+    {
+      fpi_ssm_mark_failed (ssm, error);
+      return;
+    }
+  FpiUsbTransfer *transfer = fpi_usb_transfer_new (device);
+  gboolean sending = state == STRICT_OUT_HELLO || state == STRICT_OUT_FINISHED;
+  if (sending)
+    fpi_usb_transfer_fill_bulk_full (transfer, VALIDITY_EP_CMD_OUT,
+                                    g_steal_pointer (&packet), length, g_free);
+  else
+    fpi_usb_transfer_fill_bulk (transfer, VALIDITY_EP_CMD_IN, VALIDITY_MAX_RECV_LEN);
+  /* Packet construction can be interrupted; check again at the USB handoff. */
+  if (g_cancellable_is_cancelled (operation->cancellable))
+    {
+      fpi_usb_transfer_unref (transfer);
+      fpi_ssm_mark_failed (ssm, g_error_new_literal (G_IO_ERROR, G_IO_ERROR_CANCELLED,
+                                                   "cached TLS cancelled"));
+      return;
+    }
+  fpi_usb_transfer_submit (transfer, sending ? VALIDITY_USB_SEND_TIMEOUT : VALIDITY_USB_RECV_TIMEOUT,
+                           operation->cancellable, strict_tls_transfer_cb, ssm);
+}
+
+gboolean
+validity_start_strict_tls_handshake (FpiSsm *parent,
+                                      const ValidityPairingSnapshot *snapshot,
+                                      ValiditySession *destination,
+                                      FpiSsm **active_child, GError **error)
+{
+  if (parent == NULL || snapshot == NULL || destination == NULL || active_child == NULL)
+    {
+      g_set_error_literal (error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT, "cached TLS requires borrowed inputs");
       return FALSE;
     }
-
-  fp_dbg ("handshake: server Finished verified ✓");
+  if (*active_child != NULL)
+    {
+      g_set_error_literal (error, G_IO_ERROR, G_IO_ERROR_BUSY, "cached TLS child already active");
+      return FALSE;
+    }
+  FpDevice *device = fpi_ssm_get_device (parent);
+  if (fpi_device_get_current_action (device) != FPI_DEVICE_ACTION_OPEN ||
+      destination->cipher_active || destination->handshake_hash_ctx != NULL ||
+      destination->fresh_pair_cert_body != NULL || destination->fresh_pair_cert_body_len != 0 ||
+      destination->fresh_pair_rsa_blob != NULL || destination->fresh_pair_rsa_blob_len != 0 ||
+      destination->fresh_pair_rsa_key != NULL)
+    {
+      g_set_error_literal (error, G_IO_ERROR, G_IO_ERROR_NOT_INITIALIZED,
+                           "cached TLS requires OPEN with an inactive session");
+      return FALSE;
+    }
+  if (fpi_device_action_is_cancelled (device) ||
+      g_cancellable_is_cancelled (fpi_device_get_cancellable (device)))
+    {
+      g_set_error_literal (error, G_IO_ERROR, G_IO_ERROR_CANCELLED, "cached TLS cancelled before start");
+      return FALSE;
+    }
+  ValidityStrictTls *operation = g_new0 (ValidityStrictTls, 1);
+  operation->snapshot = snapshot;
+  operation->destination = destination;
+  operation->active_child = active_child;
+  operation->cancellable = g_object_ref (fpi_device_get_cancellable (device));
+  FpiSsm *child = fpi_ssm_new_full (device, strict_tls_run_state, STRICT_NUM_STATES,
+                                   STRICT_RELEASE, "cached-tls");
+  fpi_ssm_set_data (child, operation, strict_tls_free);
+  *active_child = child;
+  fpi_ssm_start_subsm (parent, child);
   return TRUE;
 }
