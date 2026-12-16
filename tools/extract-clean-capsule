@@ -1,0 +1,51 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+
+readonly expected_length=6116
+readonly expected_sha256=08fc25cdd49873274425387a725d551ffae3f0a567fb4e00c07f42b8c33ec611
+readonly driver_offset=1577376
+
+if [[ $# -ne 2 ]]; then
+    echo "usage: $0 /path/to/synaWudfBioUsb66.dll /path/to/output.bin" >&2
+    exit 2
+fi
+
+source_dll="$1"
+output_file="$2"
+output_dir="$(dirname -- "$output_file")"
+
+if [[ ! -f "$source_dll" ]]; then
+    echo "extract-clean-capsule: source is not a regular file: $source_dll" >&2
+    exit 1
+fi
+if [[ -e "$output_file" ]]; then
+    echo "extract-clean-capsule: refusing to overwrite: $output_file" >&2
+    exit 1
+fi
+if [[ ! -d "$output_dir" ]]; then
+    echo "extract-clean-capsule: output directory does not exist: $output_dir" >&2
+    exit 1
+fi
+
+umask 077
+temporary_file="$(mktemp --tmpdir="$output_dir" .clean-capsule.XXXXXX)"
+trap 'rm -f -- "$temporary_file"' EXIT
+
+dd if="$source_dll" of="$temporary_file" bs=1 \
+    skip="$driver_offset" count="$expected_length" status=none
+
+actual_length="$(stat -c %s -- "$temporary_file")"
+actual_sha256="$(sha256sum -- "$temporary_file" | cut -d' ' -f1)"
+if [[ "$actual_length" != "$expected_length" \
+      || "$actual_sha256" != "$expected_sha256" ]]; then
+    echo "extract-clean-capsule: signed-driver artifact did not match the expected capsule" >&2
+    echo "length=$actual_length sha256=$actual_sha256" >&2
+    exit 1
+fi
+
+install -m 0600 -- "$temporary_file" "$output_file"
+echo "extract-clean-capsule: PASS"
+echo "output=$output_file"
+echo "length=$actual_length"
+echo "sha256=$actual_sha256"

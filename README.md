@@ -1,15 +1,242 @@
 # Kensington VeriMark (06cb:0088) Linux Driver
 
-An open-source `libfprint` driver for the Kensington VeriMark fingerprint key.
+An experimental `libfprint` driver for the Kensington VeriMark fingerprint
+key. This working repository imports the initial community implementation and
+is being developed against a physical revision 1.54 reader.
 
-> **Install, plug in, works.**
->
-> 1. Clone this repo into a fresh `libfprint` source tree (section 2)
-> 2. `meson compile -C builddir`
-> 3. Plug in your VeriMark
-> 4. `fprintd-enroll` (or `examples/enroll` for testing)
->
-> The driver auto-pairs with the device on first open and persists everything to `~/.local/share/libfprint/verimark-06cb-0088/`. Works on both unpaired devices and devices that have been paired elsewhere; multiple machines can independently pair the same device.
+## Current status
+
+Ubuntu detects the reader on USB, but upstream libfprint does not support
+`06cb:0088`. Historical work on the attached revision 1.54 reader completed
+fresh pairing, TLS, and real image capture. A record-layout bug in the earlier
+prototype scrambled each 144×56 sensor strip into a 56×144 image, causing NBIS
+to extract false minutiae and accept unregistered fingers. That path was
+removed. A replacement correlation prototype stored eight correctly parsed
+angle views, but a live test accepted the unregistered right middle finger on
+2 of 5 attempts. It is not an authentication solution.
+
+The current driver shares one asynchronous OPEN lifecycle for read-only cached
+session admission, explicitly selected capture resources, and privately prepared
+native sessions. By default, registered OPEN establishes authenticated volatile
+transport. With a selected capture template, OPEN also requires complete
+calibration. Registered calibrated OPEN/CLOSE passed offline tests and an attended
+empty-reader check; the upstream USB persist warning remains a separate host
+power-management limitation described below.
+Registered ENROLL and VERIFY are available in the explicitly selected
+[isolated two-view beta](docs/architecture.md#isolated-registered-beta).
+The former experimental matcher flag has no effect. The rejected correlation
+implementation, raw-template handling and obsolete enrollment/verification
+loops have been removed. Existing stored prints are preserved.
+
+The recorded host status has system `fprintd` masked while qualification
+continues; this is historical evidence, not a fresh host inspection. The
+historical reversible service override loaded the custom library from a
+separate directory; Ubuntu's packaged library remains untouched. PAM was not
+changed. See
+[`docs/overview.md`](docs/overview.md),
+[`docs/architecture.md`](docs/architecture.md), and
+[`docs/protocol-findings.md`](docs/protocol-findings.md).
+
+## Research workspace
+
+Start with the [open research plan](docs/implementation-plan.md) and
+[research source selection](docs/architecture.md#research-source-selection-and-retention).
+The private `.work/` tree contains both accepted components and failed or
+superseded experiments. An old experiment's presence is not a recommendation
+to reuse its implementation. Preserve evidence referenced by checksums; keep
+current source selection in the linked architecture section.
+
+## Development commands
+
+Install the [Ubuntu build prerequisites](#prerequisites) once.
+
+Build the driver against the repository-pinned upstream libfprint revision and
+run its synthetic pairing ceremony, native OPEN, calibration, cached-credential and TLS tests
+in ordinary and UBSan builds:
+
+```bash
+tools/build-driver
+```
+
+Run the canonical repository check, which includes the isolated build:
+
+```bash
+tools/check
+```
+
+These commands do not open the fingerprint reader, install the built library,
+or modify fprintd, PAM, Windows, pairing state, fingerprints, or device flash.
+The lifecycle tests use real libfprint state machines with fake USB completions.
+The native OPEN test uses an emulated GUsb device and the pinned public
+open/close implementation; only physical sysfs wakeup setup is suppressed.
+It exercises registered cached OPEN with a generated on-disk store, strict TLS,
+preservation under former repair controls, and close/reopen. It also exercises
+registered calibrated OPEN with a generated template and test-only identity
+substitution, including refusal of invalid template inputs before reset, claim,
+or commands. The tests check complete calibration, failure cleanup, cancellation,
+retained inputs and retry on the same device object.
+With a test-only VERIFY callback, it also exercises one acquisition, strict eleven-command
+preparation with fixed HOSTPART and supported-ROM checks, fresh detection, exact
+image decoding and worker extraction against a complete synthetic feature oracle.
+Malformed image lengths are rejected with metadata-only diagnostics before any
+worker or result publication, and the tests check drain and close. That test
+deliberately reports NOT_SUPPORTED instead of a match decision.
+It checks the overall finger-wait deadline, worker cancellation and the
+private acquisition's one-use limit. Separate registered beta tests exercise
+two-view enrollment, compatible print reload, clean verification readmission,
+and refusal after admitted failure, cancellation or enrollment.
+The credential tests generate temporary stores and keys; they do not read the
+real pairing cache. They check admission, preservation and snapshot lifetime.
+The crypto tests use generated inputs, independent expected outputs and injected
+native-library failures to check error propagation without USB or Windows.
+The strict TLS tests use an independent generated peer to verify the complete
+exchange, cancellation and cleanup, after deleting the temporary source store.
+The pairing suite exercises explicit fresh-store provisioning with generated
+credentials and fake transport: actual five-file snapshot admission, complete/split
+responses, status/certificate/peer refusal, pre-command identity durability,
+exclusive destinations and injected storage failures. It also checks exact flash
+opt-in, fresh-file modes and refusal of existing destinations.
+It performs no live pairing or flash write. Transport-only OPEN uses the
+five-file cache to establish an authenticated volatile session. Default ENROLL
+and VERIFY refuse requests; the isolated beta explicitly enables the registered
+actions. Former experimental matcher controls remain inert.
+These synthetic tests do not establish live-reader compatibility.
+
+For the offline protocol, feature and capture-builder tests without rebuilding
+libfprint, run `tools/test-protocol`. The protocol decoder, feature extractor,
+feature-pair matcher and staged calibration components have ordinary and UBSan
+synthetic tests. Prepared native acquisition uses the decoder and extractor;
+the feature-pair matcher supplies the isolated beta comparisons under its
+[explicit policy](docs/architecture.md#isolated-registered-beta).
+Capture-builder tests generate synthetic inputs and check complete command
+hashes; these tests need no Windows DLL or private capture files.
+
+The extractor's fixed mathematical profile is checked in as generated C data.
+`tools/test-protocol` verifies reproducible generation and complete extractor
+outputs for public synthetic inputs. To check the data alone, run
+`tools/generate-feature-profile.py --check`; only an explicit `--write`
+regenerates the header. The generator uses the Python standard library and
+requires no private resource files. This profile supplies extraction resources,
+not capture programs or enrollment settings. Native acquisition uses it for
+extraction, including the isolated beta.
+
+Select the intended mode explicitly, including when a shell inherits beta or
+capture settings. `B` means `VALIDITY0088_ISOLATED_BETA`, `I` means
+`VALIDITY0088_BOUNDED_INIT`, and `T` means `VALIDITY0088_CAPTURE_TEMPLATE_FILE`.
+Only the exact value `1` enables either boolean selector. Beta is frozen at
+device construction; the template and diagnostic selectors are read at OPEN.
+
+| Mode | Explicit selectors | Result and limit |
+|---|---|---|
+| Descriptor discovery | `B=0 I=0 T=` | Context enumeration selects the driver; no device OPEN or TLS. |
+| Bounded initialization | `B=0 I=1 T=` | Volatile reset/claim and bounded plaintext commands, then intentional pre-TLS refusal. |
+| Cached transport OPEN | `B=0 I=0 T=` | Read-only cache admission and authenticated volatile transport; biometric actions refuse. |
+| Calibrated OPEN | `B=0 I=0 T=<qualified absolute path>` | Transport plus COMPLETE calibration; biometric actions still refuse. |
+| Registered two-view beta | `B=1 I=0 T=<qualified absolute path>` | Calibrated OPEN and registered enrollment/verification under the [beta contract](docs/architecture.md#isolated-registered-beta). |
+| Private four-view pilot | Separate private candidate and cue handoff | Evidence only; no maintained selector enables it. |
+| System authentication | Unqualified | No system service or PAM activation follows from a probe or beta result. |
+
+Set `VALIDITY0088_LIVE_OPEN=1` only for the separately admitted OPEN/CLOSE
+probe; leave it `0` for discovery and the bounded diagnostic. Select the
+intended existing cache with `VALIDITY0088_STORAGE_DIR` for transport,
+calibrated or beta OPEN; the bounded diagnostic does not load credentials.
+These are mode selectors, not hardware authorization.
+
+Run descriptor-only discovery, which does not open the reader:
+
+```bash
+VALIDITY0088_ISOLATED_BETA=0 VALIDITY0088_BOUNDED_INIT=0 \
+VALIDITY0088_CAPTURE_TEMPLATE_FILE= VALIDITY0088_LIVE_OPEN=0 \
+  tools/probe-enumeration
+```
+
+Build the explicit cached OPEN/CLOSE probe without opening the reader:
+
+```bash
+tools/build-open-probe &&
+  probe_library_dir="$(cat .work/probe-library-path)"
+```
+
+Read the library path only after this build succeeds. Build and run probes
+sequentially. Both builders update the same path file, and each rebuild replaces
+its own binary at `.work/probe-open` or `.work/probe-initialization`. Execution
+requires USB write access and a separately selected Class 2 task
+with a bounded command transcript and recovery step, as described in
+[Mutation Classes](docs/architecture.md#mutation-classes). After that admission,
+run:
+
+```bash
+LD_LIBRARY_PATH="$probe_library_dir${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+VALIDITY0088_LIVE_OPEN=1 VALIDITY0088_ISOLATED_BETA=0 \
+VALIDITY0088_BOUNDED_INIT=0 \
+VALIDITY0088_CAPTURE_TEMPLATE_FILE= \
+  .work/probe-open
+```
+
+The library path selects the isolated libfprint produced by this build.
+The explicit zero values and empty template choose transport-only OPEN
+regardless of inherited settings. Registered OPEN validates its existing five-file
+cache read-only before USB reset, interface claim or commands. After admission
+it performs volatile reset/claim, plaintext setup and cached TLS; CLOSE tears
+down that session and releases the interface. It does not create or change host
+pairing files, perform fresh device pairing, enroll or store fingerprints, or
+write flash. `VALIDITY0088_STORAGE_DIR` can select an existing admitted cache.
+For a separately admitted calibrated OPEN/CLOSE run with the reader empty, set
+`VALIDITY0088_CAPTURE_TEMPLATE_FILE` to the absolute path of the local ROM33
+template and keep both `VALIDITY0088_ISOLATED_BETA=0` and
+`VALIDITY0088_BOUNDED_INIT=0`. OPEN requires the
+[qualified template identity](docs/architecture.md#explicit-capture-resources-for-registered-open)
+and completes calibration before returning success. An invalid template or
+simultaneous bounded initialization causes OPEN to fail before reset, interface
+claim or device commands.
+The [R33.2 explicit-template candidate](docs/research-history.md#r33-2)
+passed one attended empty-reader calibrated OPEN/CLOSE check on this reader
+on 2026-11-15. This is historical evidence, not a hardware retest of the current
+tree. Its ordinary
+user could not change the root-owned kernel USB `power/persist` setting, so
+upstream libfprint emitted a construction-time warning. The setting was left
+unchanged. This bounded OPEN/CLOSE finding does not qualify suspend/resume or
+power-management integration; do not broaden permissions merely to silence it.
+The separately built bounded-initialization diagnostic deliberately stops before
+TLS and has the effects described below.
+
+The bounded initialization harness is intentionally separate. Build it without
+opening the reader, then read its selected library path only on success:
+
+```bash
+tools/build-initialization-probe &&
+  probe_library_dir="$(cat .work/probe-library-path)"
+```
+
+After separate Class 2 admission and USB write permission, execute only its
+bounded diagnostic mode:
+
+```bash
+LD_LIBRARY_PATH="$probe_library_dir${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+VALIDITY0088_LIVE_OPEN=0 VALIDITY0088_ISOLATED_BETA=0 \
+VALIDITY0088_BOUNDED_INIT=1 VALIDITY0088_CAPTURE_TEMPLATE_FILE= \
+  .work/probe-initialization
+```
+
+The diagnostic constructs an `FpContext` and enumerates before checking its
+execution gate; enumeration alone does not run initialization. Driver OPEN
+resets USB and claims the interface before its bounded plaintext branch.
+The expected terminal message is
+`bounded-init: STOPPED: bounded reordered plaintext initialization completed; full open intentionally stopped`.
+It establishes neither TLS nor usable OPEN. The harness also prints `STOPPED`
+and returns zero for earlier OPEN errors, so check the full message: a cache,
+permission, selector, transport or command error is not successful bounded
+initialization. This path stops before pairing, host persistence, capture,
+enrollment and flash.
+
+The [registered two-view smoke](docs/protocol-findings.md#isolated-registered-beta-hardware-smoke)
+is bounded single-user/reader evidence; the [post-restart genuine miss](docs/protocol-findings.md#post-restart-verification-miss-and-saved-print-coverage)
+remains unresolved. The [private four-view pilot](docs/protocol-findings.md#four-view-pilot-cue-ordering)
+uses a distinct print and cue channel and does not qualify maintained enrollment.
+See the [acquisition history](docs/research-history.md#from-saved-comparisons-to-maintained-acquisition) and
+[generated-command results](docs/protocol-findings.md#fresh-calibration-producer-boundary)
+for earlier capture candidates and their limits. Persistent research remains
+subject to the [mutation and recovery requirements](docs/architecture.md#mutation-classes).
 
 ## 1. Device Information
 
@@ -17,11 +244,15 @@ This driver targets the **Kensington VeriMark Gen 1 USB-A Fingerprint Key** (USB
 
 The VeriMark is a small USB-A dongle with a tap (capacitive area) fingerprint sensor, built around a Synaptics / Validity pre-Prometheus chip. It speaks a Synaptics-modified TLS 1.2 protocol over USB bulk transfers. This repository contains a clean-room Linux implementation of that protocol as a `libfprint` driver, packaged for drop-in integration with the upstream `libfprint` source tree.
 
-When everything is wired up the VeriMark works with `fprintd` (and therefore with PAM-based fingerprint authentication on most Linux desktops and login managers).
+The driver is intended for `fprintd` and the existing GNOME fingerprint
+configuration, but system authentication must remain disabled until a future
+candidate closes isolated qualification and the separate recovery and
+interoperability lanes; the bounded beta smoke alone is insufficient.
 
 ## 2. Compile the Driver
 
-The driver compiles into `libfprint-2.so` and is loaded by `libfprint` automatically when a `06cb:0088` device is plugged in.
+The isolated build produces `libfprint-2.so.2`. The system keeps using its
+existing library until a separate installation step is explicitly selected.
 
 ### Prerequisites
 
@@ -33,7 +264,7 @@ The driver compiles into `libfprint-2.so` and is loaded by `libfprint` automatic
 | `glib2` (dev)     | GLib / GObject runtime + headers                |
 | `gusb` (dev)      | USB transport used by libfprint                 |
 | `gudev` (dev)     | udev integration                                |
-| `nss` (dev)       | Used by libfprint's NBIS minutiae routines      |
+| `nss` (dev)       | Required by the upstream libfprint build        |
 | `openssl` >= 3 (dev) | Used by this driver for AES, HMAC, ECDH      |
 | `pixman` (dev)    | Image scaling used by libfprint                 |
 | `pkg-config`      | Build introspection                             |
@@ -47,182 +278,133 @@ sudo pacman -S meson ninja base-devel glib2 libgusb libgudev nss openssl pixman 
 On Debian / Ubuntu:
 
 ```bash
-sudo apt install meson ninja-build build-essential libglib2.0-dev \
-    libgusb-dev libgudev-1.0-dev libnss3-dev libssl-dev libpixman-1-dev pkg-config
+sudo apt-get install python3 meson ninja-build build-essential libglib2.0-dev \
+    libgusb-dev libgudev-1.0-dev libnss3-dev libssl-dev \
+    libpixman-1-dev pkg-config libgirepository1.0-dev libcairo2-dev
 ```
 
 ### Build steps
 
-1. **Clone this repository.**
+From this repository, run `tools/build-driver`. It selects the pinned upstream
+revision, applies [the integration patch](patches/libfprint-meson.patch), copies
+the current driver sources, and builds in a source-hash-specific directory
+under `.work/`. It prints the resulting `worktree=` and `library=` paths.
+Before refreshing tests or running Meson, it verifies the copied driver and all
+three Meson files against the pinned originals with the integration patch
+applied. A mismatch is reported and the prepared tree is left unchanged for
+inspection. This validates only those selected build inputs, not unrelated
+upstream files, the compiler or toolchain, build options, or the final binary's
+identity. Test sources refresh before first setup and on accepted reuse.
+The patch registers the ordinary and UBSan cases only when VeriMark is selected.
+The builder selects their common `validity-0088` suite tag. Individual case and
+suite names remain available. `tools/check` also runs this build after the
+repository and offline tests.
 
-   ```bash
-   git clone https://github.com/visorcraft/Kensington_VeriMark_06cb-0088.git
-   cd Kensington_VeriMark_06cb-0088
-   ```
+The maintained build selects VeriMark alone. Its qualified `-fno-fast-math`
+and `-ffp-contract=off` options also apply to co-selected drivers. Confine those
+options and prove mixed and unselected builds when a mixed-driver configuration
+or upstream integration is first selected.
 
-2. **Clone upstream `libfprint`** somewhere convenient. The driver is meant to live inside its source tree.
+The script and patch are the build authorities; there is no separate manual
+Meson recipe to keep in sync. Building does not install a library or udev rule,
+open the reader, or enroll fingerprints. Use `tools/probe-enumeration` for
+USB discovery without a fingerprint session. The isolated beta uses registered
+ENROLL, VERIFY and IDENTIFY with explicit process opt-in and the calibrated OPEN
+inputs above. Any clean, drained action, including a non-match or a retry,
+allows another action of any kind on the same OPEN. A print rejected as incompatible before acquisition leaves
+admission unchanged. After an admitted failure or cancellation, complete the
+action, close with a fresh or null cancellable, and start a fresh OPEN; report
+close errors and do not reuse that instance. Do not repair or erase state to
+retry. A beta enrollment requires four accepted placements with a lift and reposition between them; a
+refused placement is reported as a retry and taken again. A verification or identification uses one
+placement against the saved host prints. A separately selected attended
+hardware test needs temporary reader access and a private print destination.
 
-   ```bash
-   git clone https://gitlab.freedesktop.org/libfprint/libfprint.git
-   ```
-
-3. **Copy the driver source into libfprint:**
-
-   ```bash
-   cp -r drivers/validity-0088 libfprint/libfprint/drivers/
-   ```
-
-4. **Register the driver with libfprint's meson.** Two upstream files need a one-line entry added:
-
-   **(a)** Open `libfprint/libfprint/meson.build` (the inner one) and find the `driver_sources` dictionary (entries like `'elan' :`, `'synaptics' :`). Add:
-
-   ```meson
-   'validity_0088' :
-       [ 'drivers/validity-0088/validity.c',
-         'drivers/validity-0088/validity-capture-builder.c',
-         'drivers/validity-0088/validity-commands.c',
-         'drivers/validity-0088/validity-crypto.c',
-         'drivers/validity-0088/validity-handshake.c',
-         'drivers/validity-0088/validity-init-data.c',
-         'drivers/validity-0088/validity-init-clean-slate.c',
-         'drivers/validity-0088/validity-enroll-data.c',
-         'drivers/validity-0088/validity-pairing.c',
-         'drivers/validity-0088/validity-pretls-pair.c',
-         'drivers/validity-0088/validity-pubkeys.c' ],
-   ```
-
-   **(b)** Open `libfprint/meson.build` (the outer one, at the project root) and find the `driver_helper_mapping` dictionary (entries like `'uru4000' : [ 'openssl' ],`). Add:
-
-   ```meson
-   'validity_0088' : [ 'openssl' ],
-   ```
-
-   This wires the driver up against libcrypto, which it uses for AES, HMAC, ECDH, and ECDSA.
-
-   The dictionary key MUST be `validity_0088` (underscore) — upstream's meson pastes it directly into a generated C identifier in `fpi-drivers.c` and a hyphen there produces invalid C. The directory and file paths stay as `validity-0088`. Both snippets live in `drivers/validity-0088/meson-fragment.txt`.
-
-5. **Configure + build libfprint** with the new driver enabled:
-
-   ```bash
-   cd libfprint
-   meson setup --wipe builddir -Ddrivers=validity_0088 -Ddoc=false
-   meson compile -C builddir
-   ```
-
-   A successful build produces `builddir/libfprint/libfprint-2.so.2`.
-
-6. **Install the udev rule** (optional, only needed if you plan to use `libfprint` examples directly without `sudo`):
-
-   ```bash
-   sudo cp ../Kensington_VeriMark_06cb-0088/packaging/70-vmark.rules /etc/udev/rules.d/
-   sudo udevadm control --reload-rules
-   sudo udevadm trigger
-   ```
-
-7. **Sanity check the build** by running the bundled `examples/verify` against the live device. Plug the VeriMark in and run:
-
-   ```bash
-   LD_LIBRARY_PATH=$(pwd)/builddir/libfprint ./builddir/examples/verify
-   ```
-
-   At the "Choose finger" prompt, pick `6` (right index). On first run with no enrolled finger you'll get `Did you remember to enroll your finger first?` — that's expected; run `examples/enroll` instead to enroll, then come back.
+Machine-specific reader-access rules and launchers remain local. Their
+installation does not follow from these build or probe instructions.
 
 ### Per-device data
 
-**You don't need to supply any.** The driver auto-pairs on first open: it generates a fresh keypair, exchanges it with the device, and persists `cert-blob`, `host-key.pem`, and `device-ecdh-pubkey.bin` to `~/.local/share/libfprint/verimark-06cb-0088/`. Subsequent opens reuse the on-disk material.
+An absent or incoherent five-file pairing cache fails ordinary cached
+`open()` before reset, interface claim or commands. The ordinary library omits
+fresh provisioning and flash writers. The offline ceremony suite includes
+the research code for synthetic tests. The clean capsule must be exactly
+6116 bytes with SHA-256
+`08fc25cdd49873274425387a725d551ffae3f0a567fb4e00c07f42b8c33ec611`.
+The repository does not redistribute this signed-driver artifact.
 
-To skip the autonomous ceremony (e.g., for debugging), set `VALIDITY0088_SKIP_AUTO_PAIR=1`. With that set and no on-disk pair material present, `open()` will fail rather than self-pair, and you can drop your own `cert-blob`, `host-key.pem`, and `device-ecdh-pubkey.bin` into the pairing storage directory by hand.
+The internal `validity_pairing_provision_fresh_store()` operation accepts an exact,
+previously absent destination under a trusted existing parent. Its caller must own
+an opened/claimed device and exclude concurrent writers and namespace changes.
+It retains the generated host key and UUID durably before its first USB OUT;
+failures preserve partial contents, report their phase and device mutation
+uncertainty, and publish no snapshot. Existing destinations always refuse, so a
+partial store cannot be retried or resumed. Success means `LOCAL_CACHE_READY`
+from the actual five-file validator. There is no registered
+caller or operator CLI; live use still requires separately verified recovery.
+
+For Synaptics package version `5.5.3536.1066`, extract and verify the local
+artifact without adding it to Git:
+
+```bash
+mkdir -p -m 700 .state/windows-driver
+tools/extract-clean-capsule /path/to/synaWudfBioUsb66.dll \
+  .state/windows-driver/clean-capsule-6116.bin
+```
 
 ### Environment variables
 
 | Environment variable | Effect |
 |---|---|
-| `VALIDITY0088_SKIP_AUTO_PAIR=1` | Disable the autonomous pairing on first open. `open()` will fail instead of self-pairing when no on-disk pair material is present. |
-| `VALIDITY0088_FLASH_LIVE=1` | Allow the post-handshake pairing ceremony's flash-write step to actually send `0x3f` / `0x41` / `0x42` frames to the device. **The default is dry-run**: the driver computes every frame and hexdumps it via the journal but does NOT send anything. Only set this once you've reviewed the dry-run output and accept the risk of touching partition 1 (the cert store). |
-| `VALIDITY0088_FLASH_DRY_RUN=1` | Force dry-run mode even when `VALIDITY0088_FLASH_LIVE=1` is set. Useful as an explicit safety override in scripts. |
-| `VALIDITY0088_FORCE_REPAIR=1` | On the next `open()`, wipe the pairing storage dir so the bootstrap runs fresh. The storage dir is `$STATE_DIRECTORY/validity-0088-pairing` when running under `fprintd` (typically `/var/lib/fprint/validity-0088-pairing/`) and `$XDG_DATA_HOME/libfprint/verimark-06cb-0088/` for CLI tools. |
+| `VALIDITY0088_LIVE_OPEN=1` | Admit execution of `.work/probe-open`; without it the tool refuses before enumeration. This enables only the documented cached OPEN/CLOSE probe and does not admit persistent operations. |
+| `VALIDITY0088_BOUNDED_INIT=1` | Select the bounded plaintext diagnostic at OPEN; use beta `0` and an empty capture template. Expected completion is an intentional pre-TLS stop, not OPEN success. |
+| `VALIDITY0088_CAPTURE_TEMPLATE_FILE=<path>` | Select calibrated registered OPEN using an absolute path to the qualified 1688-byte ROM33 template in a regular file. OPEN uses read-only access and refuses a symlink at the final path component. Unset or empty selects transport-only OPEN when beta is disabled. |
+| `VALIDITY0088_ISOLATED_BETA=1` | Select the isolated two-view libfprint beta at device construction. Requires the qualified local capture template. The process presents two enrollment stages and allows repeated verification after clean completion. |
+| `VALIDITY0088_ENABLE_EXPERIMENTAL_MATCHER` | Retired and ignored for every value; cannot enable the beta. |
+| `VALIDITY0088_FORCE_REPAIR` | Retired and ignored by OPEN for every value. Cached session admission never deletes, creates or rewrites pairing files. |
 | `VALIDITY0088_STORAGE_DIR=<path>` | Override the pairing-storage directory entirely (testing / non-systemd hosts). |
-| `VALIDITY0088_FLASH_SIGNATURE_HEX=<hex>` | When the cert-store flash write needs an attached firmware-extension signature, supply it as a hex string. Not required for the default cert-store write path. |
-| `VALIDITY0088_ENROLL_HOSTPART_CMD=<path>` | Override the embedded enroll-time HOSTPART payload with raw bytes at the given path. The file must be 10501 B and start with the `0x06` wire opcode. Debugging aid; not needed in normal operation. |
-| `VALIDITY0088_ENROLL_CAPTURE_CMD=<path>` | Override the embedded capture-program command with raw bytes at the given path. The file must be 18869 B and start with the `0x02` wire opcode. Auto-engaged on devices whose ROM family doesn't match the family the builder targets; otherwise intended only for debugging. |
 
-## 3. Quick Setup (use the fingerprint on the login screen)
+The ordinary library ignores the research controls
+`VALIDITY0088_ALLOW_CLASS4_PAIRING`, `VALIDITY0088_CLEAN_CAPSULE_FILE`,
+`VALIDITY0088_FLASH_LIVE`, `VALIDITY0088_FLASH_DRY_RUN` and
+`VALIDITY0088_FLASH_SIGNATURE_HEX`. No environment setting compiles those
+operations into the driver or authorizes live use.
 
-The steps below are written for **CachyOS / Arch with KDE Plasma 6** and the Plasma Login Manager (`plasmalogin`). They also apply almost verbatim to other Arch-based systems using SDDM or to other distros with similar PAM stacks; just substitute the right PAM service name.
+## 3. Experimental system integration
 
-### Step 1 - Make `fprintd` use your built `libfprint`
-
-**Easy path — use the bundled setup script:**
-
-```bash
-sudo packaging/setup-fprintd.sh /path/to/libfprint/builddir
-```
-
-That writes the systemd drop-in, reloads the daemon, and restarts `fprintd.service`. Skip to step 2.
-
-**Manual path** — if you'd rather edit by hand, run:
-
-```bash
-sudo systemctl edit fprintd.service
-```
-
-Add (replace the path with your actual location):
+There is no supported one-command installer yet. The tested Ubuntu setup kept
+the distro library in place and copied the custom build to a separate
+root-owned directory outside `/home`, because the packaged `fprintd` service
+uses `ProtectHome=yes`. Its systemd drop-in supplied the library path:
 
 ```ini
 [Service]
-Environment=LD_LIBRARY_PATH=/run/libfprint-validity-0088
-BindReadOnlyPaths=/path/to/libfprint/builddir/libfprint:/run/libfprint-validity-0088
+Environment=LD_LIBRARY_PATH=/usr/local/lib/fprint-validity-0088
 ```
 
-The `BindReadOnlyPaths=src:dst` line bind-mounts the build's lib directory at a stable system path (`/run/libfprint-validity-0088`) inside fprintd's mount namespace, then points `LD_LIBRARY_PATH` at that mount. This is needed because the fprintd unit ships with `ProtectHome=yes`, which hides `/home` from the service — bind-mounting to a `/home`-relative destination wouldn't help (the destination is under the hidden tmpfs), so we bind to a path outside `/home`.
+The capture program and pairing material are sensitive local artifacts. Keep
+them out of this repository, make them readable only by the service, and do not
+publish them. The exact installation and rollback commands are intentionally
+not automated until payload recovery and first-run pairing can be made safe and
+reproducible for another machine.
 
-Save, then reload and restart:
+The historical capture-program environment override is retired; prepared native
+acquisition takes explicit resources through its private interface.
 
-```bash
-sudo systemctl daemon-reload
-sudo systemctl restart fprintd.service
-```
+That historical setup exposed `Synaptics/Validity (pre-Prometheus)` through
+fprintd and used an eight-view prototype. It is not the current enrollment
+procedure: the prototype produced live false accepts. The explicit registered
+two-view beta now has bounded isolated evidence; system integration and
+lifecycle qualification remain separate gates. Earlier
+NBIS and correlation templates are incompatible with the native feature path; preserve them
+as existing user state until a separately selected migration defines disposal.
+Former matcher controls cannot enable biometric operations.
 
-### Step 2 - Confirm fprintd sees the device
-
-```bash
-fprintd-list "$USER"
-```
-
-Expected output names the device as `Synaptics/Validity (pre-Prometheus)`. If you see "No devices available" instead, double-check the `LD_LIBRARY_PATH` and `BindReadOnlyPaths` in the systemd override.
-
-### Step 3 - Enroll a fingerprint
-
-```bash
-fprintd-enroll "$USER"
-```
-
-You will be prompted to "Place your finger" ten times. Tap a single finger consistently each time. The LED glows blue while the device waits for a tap. After the tenth accepted tap, `fprintd` reports success and the print is stored in its system-managed location.
-
-### Step 4 - Wire PAM for the login screen
-
-Open a second TTY (Ctrl+Alt+F3) and log in there before changing PAM, so you have a fallback if you misconfigure something.
-
-```bash
-sudo cp /etc/pam.d/system-auth /etc/pam.d/system-auth.bak
-sudo $EDITOR /etc/pam.d/system-auth
-```
-
-Add ONE line at the very top of the `auth` section, before the existing `auth required pam_unix.so` line:
-
-```
-auth       sufficient pam_fprintd.so
-```
-
-`sufficient` means: if the fingerprint scan succeeds, that is enough to authenticate; if it fails or the user cancels, the prompt falls back to your password. This is the safe setting: as long as your password still works, you cannot lock yourself out.
-
-### Step 5 - Log out and tap to log in
-
-Log out of your current Plasma session (or reboot). At the login screen, click your user and tap your enrolled finger. The desktop should load. If the fingerprint is not recognized, the prompt falls back to asking for your password.
-
-The same PAM stack also applies to KDE's screen locker, so unlocking the screen via fingerprint works after this is set up.
-
-To extend fingerprint authentication to `sudo`, add the same `auth sufficient pam_fprintd.so` line to the top of `/etc/pam.d/sudo`.
+Do not copy generic PAM snippets from this repository. On the tested Ubuntu
+GNOME system, its existing GDM/fingerprint PAM configuration worked without
+modification. Follow your distribution's current documentation for login,
+lock-screen, or `sudo` integration, and preserve a tested password recovery
+path.
 
 ## 4. Copyright
 

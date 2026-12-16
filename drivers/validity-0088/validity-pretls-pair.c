@@ -3,9 +3,9 @@
  *
  * Pre-TLS protocol used to obtain a fresh cert+priv from the device:
  *
- *   1. 0x01 (RomInfo) — plaintext
- *   2. 0x19 (INIT_MSG2) — plaintext
- *   3. 0x06 + 5796 B clean-slate INIT_MSG4 — plaintext
+ *   1. 0x06 + 660 B normal INIT_MSG4 — plaintext
+ *   2. 0x5b — plaintext
+ *   3. 0x06 + 6116 B clean capsule — plaintext
  *   4. 0x4f + 453 B CSR request — plaintext, contains:
  *        [5 B virgin header: 4f 00 00 00 00]
  *        [4 B TLV header:    05 00 bc 01      (tag=5, size=0x01bc=444)]
@@ -19,14 +19,10 @@
  *      at offsets 534 (X) and 602 (Y), both LE
  *   8. 0x1a — plaintext
  *
- * Persists to the on-disk pairing dir:
- *   cert-blob          (184 B, the device-signed cert body)
- *   host-key.pem       (PEM-encoded fresh host EC P-256 keypair)
- *   device-ecdh-pubkey.bin (64 B, X||Y in BE form — extracted from 0x50 response)
- *
- * After this runs successfully, the regular TLS handshake (in
- * validity-handshake.c) uses cert+priv from disk and the device-ECDH-pubkey
- * from disk (falling back to baked-in if the file is missing).
+ * Explicit destination provisioning returns LOCAL_CACHE_READY only after the
+ * actual five-file store validates. This is not a device or TLS success claim.
+ * Generated identity is durably retained before commands; failures preserve
+ * partial contents and report phase plus device mutation uncertainty.
  *
  * SPDX-License-Identifier: LGPL-2.1-or-later
  */
@@ -35,21 +31,98 @@
 
 #include "drivers_api.h"
 #include "validity.h"
+#include "validity-protocol.h"
 
 #include <errno.h>
 #include <fcntl.h>
-#include <glib/gstdio.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
-#include <openssl/bn.h>
-#include <openssl/core_names.h>
-#include <openssl/ec.h>
-#include <openssl/ecdsa.h>
 #include <openssl/evp.h>
-#include <openssl/hmac.h>
 #include <openssl/pem.h>
-#include <openssl/sha.h>
+
+/* Ceremony-local exclusive storage. Retain partial contents on failure. */
+typedef struct { int parentfd, dirfd; } ValidityFreshStore;
+
+static gboolean
+fresh_io_error (GError **error, const gchar *operation)
+{
+  int err = errno;
+  g_set_error (error, G_IO_ERROR, g_io_error_from_errno (err),
+               "fresh store %s: %s", operation, g_strerror (err));
+  return FALSE;
+}
+
+static gboolean
+validity_pairing_fresh_store_close (ValidityFreshStore *store, GError **error)
+{
+  gboolean ok = TRUE;
+  int fds[] = {store->dirfd, store->parentfd};
+  store->dirfd = store->parentfd = -1;
+  for (guint i = 0; i < G_N_ELEMENTS (fds); i++)
+    if (fds[i] >= 0 && close (fds[i]) != 0 && ok)
+      ok = fresh_io_error (error, "close directory");
+  return ok;
+}
+
+static gboolean
+validity_pairing_fresh_store_create (const gchar *destination,
+                                     ValidityFreshStore *store, GError **error)
+{
+  *store = (ValidityFreshStore) {-1, -1};
+  if (!destination || !g_path_is_absolute (destination)
+      || destination[strlen (destination) - 1] == '/')
+    {
+      g_set_error_literal (error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT,
+                           "fresh destination must name an absolute new directory");
+      return FALSE;
+    }
+  g_autofree gchar *parent = g_path_get_dirname (destination);
+  g_autofree gchar *name = g_path_get_basename (destination);
+  store->parentfd = open (parent, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+  if (store->parentfd < 0) return fresh_io_error (error, "open existing parent");
+  if (mkdirat (store->parentfd, name, 0700) != 0)
+    return fresh_io_error (error, "exclusive directory creation");
+  store->dirfd = openat (store->parentfd, name,
+                         O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+  if (store->dirfd < 0) return fresh_io_error (error, "open new directory");
+  if (fchmod (store->dirfd, 0700) != 0)
+    return fresh_io_error (error, "set new directory mode");
+  return TRUE;
+}
+
+static gboolean
+validity_pairing_fresh_store_write (ValidityFreshStore *store, const gchar *name,
+                                    const guint8 *data, gsize length, GError **error)
+{
+  int fd = openat (store->dirfd, name,
+                   O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
+  if (fd < 0) return fresh_io_error (error, "exclusive file creation");
+  gboolean ok = fchmod (fd, 0600) == 0;
+  gsize used = 0;
+  while (ok && used < length)
+    {
+      ssize_t n = write (fd, data + used, length - used);
+      if (n < 0 && errno == EINTR) continue;
+      if (n <= 0) { if (n == 0) errno = EIO; ok = FALSE; }
+      else used += n;
+    }
+  if (ok) ok = fsync (fd) == 0;
+  int saved_errno = errno;
+  if (close (fd) != 0 && ok) { ok = FALSE; saved_errno = errno; }
+  if (!ok) { errno = saved_errno; return fresh_io_error (error, name); }
+  return TRUE;
+}
+
+static gboolean
+validity_pairing_fresh_store_sync (ValidityFreshStore *store,
+                                   gboolean include_parent, GError **error)
+{
+  if (fsync (store->dirfd) != 0
+      || (include_parent && fsync (store->parentfd) != 0))
+    return fresh_io_error (error, "sync directory");
+  return TRUE;
+}
 
 /* The well-known Synaptics hardcoded password (same as python-validity
  * uses for 06CB:009A). Used to derive hs_key. */
@@ -60,44 +133,6 @@ static const guint8 PASSWORD_HARDCODED[32] = {
   0x38, 0x46, 0x13, 0x9d, 0x4b, 0xec, 0x20, 0x33,
 };
 
-/* Synaptics TLS-1.2 PRF: HMAC-SHA256 chain (matches python-validity). */
-static gboolean
-synaptics_prf (const guint8 *secret, gsize secret_len,
-               const guint8 *seed, gsize seed_len,
-               guint8 *out, gsize out_len)
-{
-  guint8 a[32];
-  guint a_len = sizeof (a);
-  if (HMAC (EVP_sha256 (), secret, (int) secret_len,
-            seed, seed_len, a, &a_len) == NULL)
-    return FALSE;
-
-  gsize emitted = 0;
-  while (emitted < out_len)
-    {
-      guint8 block_seed[32 + 256];  /* generous; we always have <128 B seed */
-      g_assert (seed_len + 32 <= sizeof (block_seed));
-      memcpy (block_seed, a, 32);
-      memcpy (block_seed + 32, seed, seed_len);
-
-      guint8 block[32];
-      guint block_len = sizeof (block);
-      if (HMAC (EVP_sha256 (), secret, (int) secret_len,
-                block_seed, 32 + seed_len, block, &block_len) == NULL)
-        return FALSE;
-
-      gsize take = MIN (out_len - emitted, (gsize) block_len);
-      memcpy (out + emitted, block, take);
-      emitted += take;
-
-      /* Advance a */
-      if (HMAC (EVP_sha256 (), secret, (int) secret_len,
-                a, 32, a, &a_len) == NULL)
-        return FALSE;
-    }
-  return TRUE;
-}
-
 /* Compute hs_key (32 B, LE storage form per Synaptics convention). */
 static gboolean
 compute_hs_key (guint8 hs_key_le[32])
@@ -107,61 +142,8 @@ compute_hs_key (guint8 hs_key_le[32])
   memcpy (seed + 15, PASSWORD_HARDCODED + 16, 16);
   seed[15 + 16 + 0] = 0xaa;
   seed[15 + 16 + 1] = 0xaa;
-  return synaptics_prf (PASSWORD_HARDCODED, 16, seed, sizeof (seed),
-                        hs_key_le, 32);
-}
-
-/* Build an EVP_PKEY from a BE-encoded 32-byte EC P-256 private scalar. */
-static EVP_PKEY *
-ec_pkey_from_scalar_be (const guint8 scalar_be[32], GError **error)
-{
-  EC_KEY *ec = EC_KEY_new_by_curve_name (NID_X9_62_prime256v1);
-  if (!ec) goto fail;
-
-  BIGNUM *d = BN_bin2bn (scalar_be, 32, NULL);
-  if (!d) goto fail;
-
-  if (!EC_KEY_set_private_key (ec, d))
-    {
-      BN_free (d);
-      goto fail;
-    }
-
-  /* Compute the public point */
-  const EC_GROUP *group = EC_KEY_get0_group (ec);
-  EC_POINT *pub = EC_POINT_new (group);
-  if (!pub) { BN_free (d); goto fail; }
-  if (!EC_POINT_mul (group, pub, d, NULL, NULL, NULL))
-    {
-      EC_POINT_free (pub);
-      BN_free (d);
-      goto fail;
-    }
-  if (!EC_KEY_set_public_key (ec, pub))
-    {
-      EC_POINT_free (pub);
-      BN_free (d);
-      goto fail;
-    }
-  EC_POINT_free (pub);
-  BN_free (d);
-
-  EVP_PKEY *pkey = EVP_PKEY_new ();
-  if (!pkey) { EC_KEY_free (ec); goto fail; }
-  if (EVP_PKEY_assign_EC_KEY (pkey, ec) != 1)
-    {
-      EVP_PKEY_free (pkey);
-      EC_KEY_free (ec);
-      goto fail;
-    }
-  /* pkey now owns ec */
-  return pkey;
-
-fail:
-  if (ec) EC_KEY_free (ec);
-  g_set_error_literal (error, G_IO_ERROR, G_IO_ERROR_FAILED,
-                       "failed to build EC_KEY from scalar");
-  return NULL;
+  return validity_tls12_prf (PASSWORD_HARDCODED, 16, NULL, 0,
+                             seed, sizeof (seed), hs_key_le, 32);
 }
 
 /* Sign `data` with `pkey` using ECDSA-SHA256, return DER-encoded sig.
@@ -252,133 +234,157 @@ exchange (FpDevice *dev, const guint8 *out, gsize out_len,
   return buf;
 }
 
-/* Save raw bytes to a 0600 file. */
 static gboolean
-write_file_secret (const gchar *path, const guint8 *data, gsize len, GError **error)
+require_success_response (const gchar  *operation,
+                          const guint8 *response,
+                          gsize         response_len,
+                          GError      **error)
 {
-  int fd = g_open (path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
-  if (fd < 0)
-    {
-      g_set_error (error, G_IO_ERROR, g_io_error_from_errno (errno),
-                   "open(%s): %s", path, g_strerror (errno));
-      return FALSE;
-    }
-  ssize_t w = write (fd, data, len);
-  close (fd);
-  if (w != (ssize_t) len)
-    {
-      g_set_error (error, G_IO_ERROR, G_IO_ERROR_FAILED,
-                   "short write to %s: %zd != %zu", path, w, len);
-      return FALSE;
-    }
-  return TRUE;
+  if (response_len >= 2 && response[0] == 0x00 && response[1] == 0x00)
+    return TRUE;
+
+  g_set_error (error, G_IO_ERROR, G_IO_ERROR_FAILED,
+               "%s rejected: status %02x %02x (%zu B response)",
+               operation,
+               response_len > 0 ? response[0] : 0xff,
+               response_len > 1 ? response[1] : 0xff,
+               response_len);
+  return FALSE;
 }
 
-/* Save PEM-encoded private key with 0600 perms. */
 static gboolean
-write_pem_key (const gchar *path, EVP_PKEY *pkey, GError **error)
+load_clean_capsule (guint8 **out_data, gsize *out_len, GError **error)
 {
-  FILE *fp = fopen (path, "w");
-  if (!fp)
+  const gchar *path = g_getenv ("VALIDITY0088_CLEAN_CAPSULE_FILE");
+  g_autofree gchar *contents = NULL;
+  gsize length = 0;
+
+  if (path == NULL || *path == '\0')
     {
-      g_set_error (error, G_IO_ERROR, g_io_error_from_errno (errno),
-                   "fopen(%s): %s", path, g_strerror (errno));
+      g_set_error_literal (error, G_IO_ERROR, G_IO_ERROR_NOT_INITIALIZED,
+                           "VALIDITY0088_CLEAN_CAPSULE_FILE is required for "
+                           "fresh pairing");
       return FALSE;
     }
-  int ok = PEM_write_PrivateKey (fp, pkey, NULL, NULL, 0, NULL, NULL);
-  fclose (fp);
-  chmod (path, 0600);
-  if (!ok)
-    {
-      g_set_error (error, G_IO_ERROR, G_IO_ERROR_FAILED,
-                   "PEM_write_PrivateKey failed");
-      return FALSE;
-    }
+
+  if (!g_file_get_contents (path, &contents, &length, error))
+    return FALSE;
+
+  g_autofree gchar *sha256 = g_compute_checksum_for_data (
+      G_CHECKSUM_SHA256, (const guchar *) contents, length);
+  if (!validity_clean_capsule_metadata_validate (length, sha256, error))
+    return FALSE;
+
+  *out_data = (guint8 *) g_steal_pointer (&contents);
+  *out_len = length;
   return TRUE;
 }
 
 gboolean
-validity_pairing_run_pretls_fresh_pair_ceremony (FpDevice *dev, GError **error)
+validity_pairing_provision_fresh_store (FpDevice *dev, const gchar *destination,
+                                        ValidityProvisionResult *result,
+                                        ValidityPairingSnapshot **out_snapshot,
+                                        GError **error)
 {
+  g_return_val_if_fail (result != NULL && out_snapshot != NULL, FALSE);
+  *result = (ValidityProvisionResult) {VALIDITY_PROVISION_ADMISSION, FALSE};
+  *out_snapshot = NULL;
+  ValidityFreshStore store = {-1, -1};
+  ValidityPairingSnapshot *snapshot = NULL;
+  guint8 host_uuid[16];
+  BIO *pem = NULL;
   guint8 *resp = NULL;
   gsize resp_len = 0;
   guint8 *req = NULL;
   guint8 *sig_der = NULL;
   EVP_PKEY *fresh_pkey = NULL;
   EVP_PKEY *hs_pkey = NULL;
+  g_autofree guint8 *clean_capsule = NULL;
+  gsize clean_capsule_len = 0;
   gboolean ok = FALSE;
 
-  fp_info ("=== pre-TLS fresh-pair ceremony starting ===");
+  if (g_strcmp0 (g_getenv ("VALIDITY0088_ALLOW_CLASS4_PAIRING"), "1") != 0)
+    {
+      g_set_error_literal (error, G_IO_ERROR, G_IO_ERROR_PERMISSION_DENIED,
+                           "fresh pairing is disabled without "
+                           "VALIDITY0088_ALLOW_CLASS4_PAIRING=1");
+      return FALSE;
+    }
 
-  /* Step 1: 0x01 (RomInfo) */
-  fp_dbg ("step 1: 0x01 RomInfo");
-  guint8 op = 0x01;
+  /* Validate the local artifact before sending anything to the reader. */
+  if (!load_clean_capsule (&clean_capsule, &clean_capsule_len, error))
+    return FALSE;
+
+  result->phase = VALIDITY_PROVISION_CREATE_STORE;
+  if (!validity_pairing_fresh_store_create (destination, &store, error)) goto out;
+  result->phase = VALIDITY_PROVISION_RETAIN_IDENTITY;
+  fresh_pkey = validity_pairing_generate_host_keypair (error);
+  if (!fresh_pkey || !validity_pairing_generate_host_uuid (host_uuid, error)) goto out;
+  pem = BIO_new (BIO_s_mem ());
+  if (!pem || PEM_write_bio_PrivateKey (pem, fresh_pkey, NULL, NULL, 0, NULL, NULL) != 1)
+    {
+      g_set_error_literal (error, G_IO_ERROR, G_IO_ERROR_FAILED, "host key serialization failed");
+      goto out;
+    }
+  char *pem_data;
+  long pem_length = BIO_get_mem_data (pem, &pem_data);
+  if (pem_length <= 0
+      || !validity_pairing_fresh_store_write (&store, "host-key.pem",
+                                             (guint8 *) pem_data, pem_length, error)
+      || !validity_pairing_fresh_store_write (&store, "host-uuid", host_uuid, 16, error)
+      || !validity_pairing_fresh_store_sync (&store, TRUE, error)) goto out;
+  result->phase = VALIDITY_PROVISION_PROTOCOL;
+
+  /* Step 1: 0x06 + normal INIT_MSG4. */
+  fp_dbg ("step 1: 0x06 + normal INIT_MSG4 (661 B total)");
+  req = g_malloc (1 + VALIDITY_INIT_MSG4_PAYLOAD_LEN);
+  req[0] = VALIDITY_OP_INIT_MSG4;
+  memcpy (req + 1, validity_init_msg4_payload,
+          VALIDITY_INIT_MSG4_PAYLOAD_LEN);
+  /* A short or failed first OUT still leaves device state uncertain. */
+  result->device_may_have_changed = TRUE;
+  resp = exchange (dev, req, 1 + VALIDITY_INIT_MSG4_PAYLOAD_LEN,
+                   &resp_len, error);
+  if (!resp) goto out;
+  if (!require_success_response ("normal INIT_MSG4", resp, resp_len, error))
+    goto out;
+  g_clear_pointer (&resp, g_free);
+  g_clear_pointer (&req, g_free);
+
+  /* Step 2: 0x5b. */
+  fp_dbg ("step 2: 0x5b");
+  guint8 op = VALIDITY_OP_UNKNOWN_5B;
   resp = exchange (dev, &op, 1, &resp_len, error);
   if (!resp) goto out;
+  if (!require_success_response ("0x5b", resp, resp_len, error))
+    goto out;
   g_clear_pointer (&resp, g_free);
 
-  /* Step 2: 0x19 INIT_MSG2 */
-  fp_dbg ("step 2: 0x19 INIT_MSG2");
-  op = 0x19;
-  resp = exchange (dev, &op, 1, &resp_len, error);
-  if (!resp) goto out;
-  g_clear_pointer (&resp, g_free);
-
-  /* Step 3: 0x06 + clean-slate INIT_MSG4 */
-  fp_dbg ("step 3: 0x06 + clean-slate INIT_MSG4 (5797 B total)");
-  guint8 *init4 = g_malloc (1 + VALIDITY_INIT_MSG4_CLEAN_SLATE_LEN);
+  /* Step 3: 0x06 + the exact signed-driver clean capsule. */
+  fp_dbg ("step 3: 0x06 + clean capsule (%zu B total)",
+          1 + clean_capsule_len);
+  guint8 *init4 = g_malloc (1 + clean_capsule_len);
   init4[0] = 0x06;
-  memcpy (init4 + 1, validity_init_msg4_clean_slate_payload,
-          VALIDITY_INIT_MSG4_CLEAN_SLATE_LEN);
-  resp = exchange (dev, init4, 1 + VALIDITY_INIT_MSG4_CLEAN_SLATE_LEN,
+  memcpy (init4 + 1, clean_capsule, clean_capsule_len);
+  resp = exchange (dev, init4, 1 + clean_capsule_len,
                    &resp_len, error);
   g_free (init4);
   if (!resp) goto out;
-  if (resp_len < 2 || resp[0] != 0x00 || resp[1] != 0x00)
-    {
-      g_set_error (error, G_IO_ERROR, G_IO_ERROR_FAILED,
-                   "clean-slate INIT_MSG4 rejected: status %02x %02x",
-                   resp_len > 0 ? resp[0] : 0xff,
-                   resp_len > 1 ? resp[1] : 0xff);
-      goto out;
-    }
+  if (!require_success_response ("clean-capsule INIT_MSG4",
+                                 resp, resp_len, error))
+    goto out;
   g_clear_pointer (&resp, g_free);
 
-  /* Step 4: generate fresh host EC P-256 keypair */
-  fp_dbg ("step 4: generate fresh host EC P-256 keypair");
-  EVP_PKEY_CTX *kctx = EVP_PKEY_CTX_new_id (EVP_PKEY_EC, NULL);
-  if (!kctx
-      || EVP_PKEY_keygen_init (kctx) <= 0
-      || EVP_PKEY_CTX_set_ec_paramgen_curve_nid (kctx, NID_X9_62_prime256v1) <= 0
-      || EVP_PKEY_keygen (kctx, &fresh_pkey) <= 0)
-    {
-      if (kctx) EVP_PKEY_CTX_free (kctx);
-      g_set_error_literal (error, G_IO_ERROR, G_IO_ERROR_FAILED,
-                           "fresh keypair generation failed");
-      goto out;
-    }
-  EVP_PKEY_CTX_free (kctx);
+  /* The host identity has already been retained durably. */
 
-  /* Extract X, Y, and the private scalar */
-  guint8 x_be[32] = {0}, y_be[32] = {0}, x_le[32], y_le[32];
-  guint8 priv_be[32] = {0};
-  {
-    BIGNUM *x_bn = NULL, *y_bn = NULL, *d_bn = NULL;
-    if (EVP_PKEY_get_bn_param (fresh_pkey, OSSL_PKEY_PARAM_EC_PUB_X, &x_bn) <= 0
-        || EVP_PKEY_get_bn_param (fresh_pkey, OSSL_PKEY_PARAM_EC_PUB_Y, &y_bn) <= 0
-        || EVP_PKEY_get_bn_param (fresh_pkey, OSSL_PKEY_PARAM_PRIV_KEY, &d_bn) <= 0)
-      {
-        BN_free (x_bn); BN_free (y_bn); BN_free (d_bn);
-        g_set_error_literal (error, G_IO_ERROR, G_IO_ERROR_FAILED,
-                             "failed to extract keypair components");
-        goto out;
-      }
-    BN_bn2binpad (x_bn, x_be, 32);
-    BN_bn2binpad (y_bn, y_be, 32);
-    BN_bn2binpad (d_bn, priv_be, 32);
-    BN_free (x_bn); BN_free (y_bn); BN_free (d_bn);
-    for (int i = 0; i < 32; i++) { x_le[i] = x_be[31 - i]; y_le[i] = y_be[31 - i]; }
-  }
+  guint8 x_be[32], y_be[32], x_le[32], y_le[32];
+  if (!validity_pairing_get_pubkey_xy (fresh_pkey, x_be, y_be, error))
+    goto out;
+  for (int i = 0; i < 32; i++)
+    {
+      x_le[i] = x_be[31 - i];
+      y_le[i] = y_be[31 - i];
+    }
 
   /* Step 5: build cert body + sign with hs_key */
   guint8 cert_body[184];
@@ -394,7 +400,7 @@ validity_pairing_run_pretls_fresh_pair_ceremony (FpDevice *dev, GError **error)
   guint8 hs_key_be[32];
   for (int i = 0; i < 32; i++) hs_key_be[i] = hs_key_le[31 - i];
 
-  hs_pkey = ec_pkey_from_scalar_be (hs_key_be, error);
+  hs_pkey = validity_ec_keypair_from_scalar (hs_key_be, error);
   if (!hs_pkey) goto out;
 
   gsize sig_len = 0;
@@ -428,11 +434,12 @@ validity_pairing_run_pretls_fresh_pair_ceremony (FpDevice *dev, GError **error)
   g_free (resp_extra_buf);
 
   fp_dbg ("0x4f response: %zu B", resp_len);
-  if (resp_len < 6 + 184 || resp[0] != 0x00 || resp[1] != 0x00)
+  if (!require_success_response ("0x4f", resp, resp_len, error))
+    goto out;
+  if (resp_len < 6 + 184)
     {
       g_set_error (error, G_IO_ERROR, G_IO_ERROR_FAILED,
-                   "0x4f returned status %02x %02x (%zu B total)",
-                   resp[0], resp[1], resp_len);
+                   "0x4f response too short (%zu B; need >=190)", resp_len);
       goto out;
     }
   /* layout: status(2) + length LE u32(4) + cert body(184) */
@@ -441,22 +448,21 @@ validity_pairing_run_pretls_fresh_pair_ceremony (FpDevice *dev, GError **error)
                    | ((guint32) resp[4] << 16)
                    | ((guint32) resp[5] << 24);
   if (cert_len != 184)
-    fp_warn ("unexpected cert length in 0x4f response: %u (continuing anyway)",
-             cert_len);
+    {
+      g_set_error (error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA,
+                   "unexpected cert length in 0x4f response: %u", cert_len);
+      goto out;
+    }
 
   const guint8 *signed_cert = resp + 6;
   /* Sanity: cert's X/Y should echo what we sent */
-  if (memcmp (signed_cert + 8, x_le, 32) != 0)
+  if (memcmp (signed_cert + 8, x_le, 32) != 0
+      || memcmp (signed_cert + 76, y_le, 32) != 0)
     {
       g_set_error_literal (error, G_IO_ERROR, G_IO_ERROR_FAILED,
-                           "device returned cert with different X — protocol violation");
+                           "device returned cert with different X/Y — protocol violation");
       goto out;
     }
-  fp_info ("device signed cert; trailer = "
-           "%02x%02x%02x%02x%02x%02x%02x%02x...",
-           signed_cert[152], signed_cert[153], signed_cert[154], signed_cert[155],
-           signed_cert[156], signed_cert[157], signed_cert[158], signed_cert[159]);
-
   /* Save the cert body separately so we don't lose it during subsequent steps */
   guint8 signed_cert_copy[184];
   memcpy (signed_cert_copy, signed_cert, 184);
@@ -467,6 +473,8 @@ validity_pairing_run_pretls_fresh_pair_ceremony (FpDevice *dev, GError **error)
   op = 0x01;
   resp = exchange (dev, &op, 1, &resp_len, error);
   if (!resp) goto out;
+  if (!require_success_response ("repeated RomInfo", resp, resp_len, error))
+    goto out;
   g_clear_pointer (&resp, g_free);
 
   /* Step 8: 0x50 — receive device ECDH pubkey */
@@ -489,6 +497,8 @@ validity_pairing_run_pretls_fresh_pair_ceremony (FpDevice *dev, GError **error)
   g_clear_error (&eextra);
   g_free (resp_extra_buf);
 
+  if (!require_success_response ("device state", resp, resp_len, error))
+    goto out;
   if (resp_len < 634)
     {
       g_set_error (error, G_IO_ERROR, G_IO_ERROR_FAILED,
@@ -503,11 +513,6 @@ validity_pairing_run_pretls_fresh_pair_ceremony (FpDevice *dev, GError **error)
       device_ecdh_x_be[i] = resp[534 + 31 - i];
       device_ecdh_y_be[i] = resp[602 + 31 - i];
     }
-  fp_dbg ("extracted device ECDH X (first 8 BE): "
-          "%02x%02x%02x%02x%02x%02x%02x%02x",
-          device_ecdh_x_be[0], device_ecdh_x_be[1], device_ecdh_x_be[2],
-          device_ecdh_x_be[3], device_ecdh_x_be[4], device_ecdh_x_be[5],
-          device_ecdh_x_be[6], device_ecdh_x_be[7]);
   g_clear_pointer (&resp, g_free);
 
   /* Step 9: 0x1a (enroll session start; protocol setup) */
@@ -515,36 +520,32 @@ validity_pairing_run_pretls_fresh_pair_ceremony (FpDevice *dev, GError **error)
   op = 0x1a;
   resp = exchange (dev, &op, 1, &resp_len, error);
   if (!resp) goto out;
+  if (!require_success_response ("final session start", resp, resp_len, error))
+    goto out;
   g_clear_pointer (&resp, g_free);
 
-  /* Step 10: persist cert + priv + ECDH pubkey to disk */
-  g_autofree gchar *dir = validity_pairing_get_storage_dir ();
-  if (!validity_pairing_ensure_storage_dir (error))
-    goto out;
-
-  g_autofree gchar *cert_path = g_build_filename (dir, "cert-blob", NULL);
-  g_autofree gchar *key_path  = g_build_filename (dir, "host-key.pem", NULL);
-  g_autofree gchar *ecdh_path = g_build_filename (dir, "device-ecdh-pubkey.bin", NULL);
-
-  if (!write_file_secret (cert_path, signed_cert_copy, 184, error))
-    goto out;
-  fp_info ("wrote %s (184 B device-signed cert)", cert_path);
-
-  if (!write_pem_key (key_path, fresh_pkey, error))
-    goto out;
-  fp_info ("wrote %s (PEM-encoded fresh host keypair)", key_path);
-
+  result->phase = VALIDITY_PROVISION_PUBLISH_FILES;
   guint8 ecdh_xy[64];
   memcpy (ecdh_xy, device_ecdh_x_be, 32);
   memcpy (ecdh_xy + 32, device_ecdh_y_be, 32);
-  if (!write_file_secret (ecdh_path, ecdh_xy, 64, error))
-    goto out;
-  fp_info ("wrote %s (64 B device ECDH pubkey X||Y in BE form)", ecdh_path);
-
-  fp_info ("=== pre-TLS fresh-pair ceremony COMPLETE ===");
+  if (!validity_pairing_fresh_store_write (&store, "cert-blob", signed_cert_copy, 184, error)
+      || !validity_pairing_fresh_store_write (&store, "device-ecdh-pubkey.bin", ecdh_xy, 64, error)
+      || !validity_pairing_fresh_store_write (&store, "pair-uuid", host_uuid, 16, error)
+      || !validity_pairing_fresh_store_sync (&store, FALSE, error)) goto out;
+  result->phase = VALIDITY_PROVISION_VALIDATE;
+  if (!validity_pairing_snapshot_load_at (store.dirfd, &snapshot, error)) goto out;
+  result->phase = VALIDITY_PROVISION_CLOSE;
+  if (!validity_pairing_fresh_store_close (&store, error)) goto out;
+  result->phase = VALIDITY_PROVISION_LOCAL_CACHE_READY;
+  *out_snapshot = snapshot;
+  snapshot = NULL;
   ok = TRUE;
 
 out:
+  /* Cleanup closes both descriptors, never removes retained identity/files. */
+  validity_pairing_fresh_store_close (&store, NULL);
+  validity_pairing_snapshot_free (snapshot);
+  BIO_free (pem);
   if (resp) g_free (resp);
   if (req) g_free (req);
   if (sig_der) g_free (sig_der);

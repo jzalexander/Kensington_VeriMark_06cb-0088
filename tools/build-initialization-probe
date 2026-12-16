@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+
+repo_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$repo_root"
+
+source "$repo_root/tools/probe-build.sh"
+probe_build tools/probe-initialization.c .work/probe-initialization
+
+printf '%s\n' "$probe_library_path" > .work/probe-library-path
+echo "build-initialization-probe: PASS"
