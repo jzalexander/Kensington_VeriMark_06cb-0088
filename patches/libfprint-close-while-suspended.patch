@@ -1,0 +1,42 @@
+fp-device: let a suspended device be closed
+
+fp_device_close() refuses a suspended device as busy. A client that goes away
+between suspend and resume then leaves it open for good, as fprintd closes it
+only once. A device removed while suspended is worse: fp_device_resume()
+refuses it, so it can never be closed and never leaves its FpContext, and
+fprintd keeps offering it beside the reader that replaced it. Closing needs
+only that no operation runs.
+
+A resume may then arrive while the close is still finishing, which
+fpi_device_resume() held to be impossible: it aborted. Complete it at once.
+
+--- a/libfprint/fp-device.c
++++ b/libfprint/fp-device.c
+@@ -922,7 +922,8 @@
+       return;
+     }
+ 
+-  if (priv->current_task || priv->is_suspended)
++  /* A suspended device may be closed: nothing runs, and it may be removed. */
++  if (priv->current_task)
+     {
+       g_task_return_error (task,
+                            fpi_device_error_new (FP_DEVICE_ERROR_BUSY));
+--- a/libfprint/fpi-device.c
++++ b/libfprint/fpi-device.c
+@@ -1799,6 +1799,7 @@
+   switch (priv->current_action)
+     {
+     case FPI_DEVICE_ACTION_NONE:
++    case FPI_DEVICE_ACTION_CLOSE: /* a suspended device may be closed */
+       fpi_device_resume_complete (device, NULL);
+       break;
+ 
+@@ -1822,7 +1823,6 @@
+     default:
+     case FPI_DEVICE_ACTION_PROBE:
+     case FPI_DEVICE_ACTION_OPEN:
+-    case FPI_DEVICE_ACTION_CLOSE:
+     case FPI_DEVICE_ACTION_DELETE:
+     case FPI_DEVICE_ACTION_LIST:
+     case FPI_DEVICE_ACTION_CLEAR_STORAGE:

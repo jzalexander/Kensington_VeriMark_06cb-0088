@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+# Run the driver under the installed fprintd against the emulated reader.
+#   tools/test-emulated LIBFPRINT_SO [test-emulated-reader.py arguments]
+set -euo pipefail
+
+repo_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+library="$(realpath -- "${1:?usage: tools/test-emulated LIBFPRINT_SO [arguments]}")"
+shift
+cd "$repo_root"
+mkdir -p .work
+
+for need in /usr/libexec/fprintd "$(command -v dbus-daemon || echo dbus-daemon)"; do
+    [[ -x $need ]] || { echo "test-emulated: missing $need" >&2; exit 1; }
+done
+pkg-config --exists libusb-1.0 || { echo "test-emulated: missing development package: libusb-1.0" >&2; exit 1; }
+
+reader=.work/emulated-reader.so
+cc -std=gnu11 -O2 -Wall -Wextra -Werror -Wno-missing-field-initializers -Wno-unused-function -shared -fPIC \
+    -Idrivers/validity-0088 -Itests $(pkg-config --cflags libusb-1.0 gio-2.0) \
+    tests/emulated-reader.c drivers/validity-0088/validity-{calibration,protocol,capture-builder}.c \
+    -o "$reader.$$" $(pkg-config --libs gio-2.0 libcrypto) -lm
+mv -- "$reader.$$" "$reader"  # another run may be using the old one
+
+python3 -B tests/test-emulated-reader.py --library "$library" --reader "$repo_root/$reader" "$@"

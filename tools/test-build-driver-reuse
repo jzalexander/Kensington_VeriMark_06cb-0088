@@ -48,7 +48,7 @@ def main():
             (fixture / name).mkdir(parents=True)
         shutil.copytree(ROOT / 'drivers/validity-0088',
                         fixture / 'drivers/validity-0088')
-        shutil.copy2(ROOT / 'patches/libfprint-meson.patch', fixture / 'patches')
+        patches = [shutil.copy2(p, fixture / 'patches') for p in sorted((ROOT / 'patches').glob('*.patch'))]
         for source in (ROOT / 'tests').iterdir():
             if source.is_file():
                 shutil.copy2(source, fixture / 'tests')
@@ -57,7 +57,7 @@ def main():
         hash_command = r'''{
             find drivers/validity-0088 -type f -print0 \
                 | LC_ALL=C sort -z | xargs -0 sha256sum
-            sha256sum patches/libfprint-meson.patch
+            sha256sum patches/*.patch
         } | sha256sum | cut -d' ' -f1'''
         driver_hash = subprocess.check_output(
             ['bash', '-c', hash_command], cwd=fixture, text=True).strip()
@@ -74,7 +74,7 @@ def main():
             shutil.rmtree(driver)
         shutil.copytree(fixture / 'drivers/validity-0088', driver)
         subprocess.run(['git', '-C', str(prepared), 'apply',
-                        str(fixture / 'patches/libfprint-meson.patch')], check=True)
+                        *map(str, patches)], check=True)
         (prepared / 'builddir').mkdir()
         (prepared / 'builddir/existing-output').write_text('preserve me\n')
 

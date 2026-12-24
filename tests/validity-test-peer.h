@@ -184,11 +184,11 @@ test_tls_second (TestTlsPeer *tls, const guint8 *packet, gsize size, TestTlsFaul
   if (fault == TEST_TLS_BAD_MAC) tls->final->data[30]^=1;
 }
 
-static ValidityPairingSnapshot *
-test_tls_snapshot (TestTlsPeer *tls)
+/* Write the pairing store a driver paired with this peer would hold. */
+static void
+test_tls_write_store (TestTlsPeer *tls, const gchar *store)
 {
-  GError *error=NULL; gchar *store=g_dir_make_tmp ("validity-cached-tls-XXXXXX",&error);
-  g_assert_no_error (error); g_assert_true (g_setenv ("VALIDITY0088_STORAGE_DIR",store,TRUE));
+  GError *error=NULL;
   guint8 public[64], uuid[16]={0x42};
   g_assert_true (validity_pairing_get_pubkey_xy (tls->peer,public,public+32,NULL));
   BIO *bio=BIO_new (BIO_s_mem ()); g_assert_cmpint (PEM_write_bio_PrivateKey (bio,tls->host,NULL,NULL,0,NULL,NULL), ==, 1);
@@ -197,13 +197,23 @@ test_tls_snapshot (TestTlsPeer *tls)
   gsize sizes[] = {184,size,64,16,16};
   for (guint i=0; i<5; i++)
     { g_autofree gchar *path=g_build_filename (store,names[i],NULL); g_assert_true (g_file_set_contents (path,(const gchar *)bytes[i],sizes[i],&error)); g_assert_no_error (error); }
-  BIO_free (bio); ValidityPairingSnapshot *snapshot=NULL;
+  BIO_free (bio);
+}
+
+#ifndef TEST_TLS_PEER_ONLY
+static ValidityPairingSnapshot *
+test_tls_snapshot (TestTlsPeer *tls)
+{
+  GError *error=NULL; gchar *store=g_dir_make_tmp ("validity-cached-tls-XXXXXX",&error);
+  g_assert_no_error (error); g_assert_true (g_setenv ("VALIDITY0088_STORAGE_DIR",store,TRUE));
+  test_tls_write_store (tls,store);
+  ValidityPairingSnapshot *snapshot=NULL;
   g_assert_true (validity_pairing_snapshot_load (&snapshot,&error)); g_assert_no_error (error);
   for (guint i=0; i<5; i++)
     { g_autofree gchar *path=g_build_filename (store,names[i],NULL); g_assert_cmpint (g_remove (path), ==, 0); }
   g_assert_cmpint (g_rmdir (store), ==, 0); g_free (store); return snapshot;
 }
-
+#endif
 
 static void test_tls_reset (TestTlsPeer *tls)
 {
@@ -212,14 +222,18 @@ static void test_tls_reset (TestTlsPeer *tls)
   g_clear_pointer (&tls->final,g_byte_array_unref);
   tls->transcript=g_byte_array_new ();
 }
-static void test_tls_init (TestTlsPeer *tls)
+/* Pair the two keys: the host's public key goes into the certificate. */
+static void test_tls_adopt (TestTlsPeer *tls, EVP_PKEY *host, EVP_PKEY *peer)
 {
-  tls->host=EVP_PKEY_Q_keygen (NULL,NULL,"EC","prime256v1");
-  tls->peer=EVP_PKEY_Q_keygen (NULL,NULL,"EC","prime256v1");
+  tls->host=host; tls->peer=peer;
   g_assert_nonnull (tls->host); g_assert_nonnull (tls->peer); guint8 point[64];
   g_assert_true (validity_pairing_get_pubkey_xy (tls->host,point,point+32,NULL));
   for (guint i=0; i<32; i++) { tls->certificate[8+i]=point[31-i]; tls->certificate[76+i]=point[63-i]; }
   test_tls_reset (tls);
+}
+static void test_tls_init (TestTlsPeer *tls)
+{
+  test_tls_adopt (tls,EVP_PKEY_Q_keygen (NULL,NULL,"EC","prime256v1"),EVP_PKEY_Q_keygen (NULL,NULL,"EC","prime256v1"));
 }
 static void test_tls_clear (TestTlsPeer *tls)
 {

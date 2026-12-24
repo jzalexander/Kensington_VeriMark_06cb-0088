@@ -267,7 +267,7 @@ answer improves understanding but changes no driver code.
 
 | Question | Method | Feeds |
 | --- | --- | --- |
-| What caused the earlier private fprintd verification timeout, and the indicator-light symptom? | hardware session | daemon and LED handling |
+| What caused the earlier private fprintd verification timeout? The indicator light staying on is explained: nothing turned it off ([light](architecture.md#isolated-registered-beta)); confirm the corrected light on the reader. | hardware session | daemon and LED handling |
 | What is OPEN latency, and must the reader be empty during calibration? | measurement | activation |
 | How much does the comparison conflict index speed real comparisons, how often do inconclusive work-limit exits occur, and what is whole-operation latency? | measurement | matcher cost policy |
 | How long are live cancellation and hardware close? | measurement | lifecycle |
@@ -333,15 +333,14 @@ Use architecture's [system boundary](architecture.md#system-boundary),
     matches the enrolled finger, wrong fingers fail, cancellation cleans up, and
     all host state stays under the isolated directory.
   - Verified via: the step 3 hardware session, with PASS/FAIL/BLOCKED outcomes.
-  - Current boundary: the four-view beta with its quality floor is
-    build/unit-validated and reproduces the frozen offline results on saved
-    captures. The [isolated beta smoke](protocol-findings.md#isolated-registered-beta-hardware-smoke)
+  - Current boundary: the twelve-view beta under the current rule matched its
+    finger on 25 of 26 touches in three sessions through a private fprintd and
+    accepted none of 42 touches of other fingers (2026-12-16, one user; the
+    `aligned-rule-live`, `restart-live` and `more-fingers` packets). The [isolated beta smoke](protocol-findings.md#isolated-registered-beta-hardware-smoke)
     covered the earlier two-view policy only.
-  - Remaining: hardware recognition of the four-view beta, including retry and
-    identify, repeated reliability, cancellation/recovery, capture-resource
-    distribution, the private-daemon reload, and placement admission (no release
-    signal is known). Admitted failure or cancellation and enrollment need a
-    fresh OPEN; a clean verification permits another.
+  - Remaining: identification with several fingers, reliability across days,
+    and capture-resource distribution. A failed action needs a fresh OPEN; a
+    clean or cancelled one permits another.
 
 ## Phase 4: Recovery And Interoperability
 
@@ -351,6 +350,12 @@ Use architecture's [system boundary](architecture.md#system-boundary),
     succeeds. The ordinary volatile USB reset owned by
     [OPEN](architecture.md#native-cached-session-admission) is permitted;
     persistent recovery operations are not.
+  - Offline (2026-12-24): the driver recovers from sleep, idle or during an
+    action, and from unplugging, under the real fprintd against the
+    [emulated reader](architecture.md#native-acquisition-and-extraction).
+  - Live (2026-12-24): USB suspend of the reader alone, power lost during it and
+    an unplug all recover ([state](architecture.md#completion-boundary)). Owed: one
+    sleep of the whole machine.
   - Order: reconnect with a saved print and a fresh OPEN on each device
     generation; then real idle suspend/resume with fresh verification. Suspend
     during an active action and Windows reuse are separate lanes. The live

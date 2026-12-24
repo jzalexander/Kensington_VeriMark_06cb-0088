@@ -158,7 +158,19 @@ typedef struct {
   ValidityBetaWork *work;
 } ValidityBetaAction;
 
-enum { BETA_CAPTURE, BETA_ABSORB, BETA_SCORE, BETA_STATES };
+/* An unplugged reader first fails the running transfer; the hub reports it gone
+ * a little later (0.27 s, live 2026-12-24). Only then is it known as
+ * removed, so an action that failed that way waits this long before it ends. */
+enum { VALIDITY_BETA_REMOVAL_MS = 1000 };
+typedef struct ValidityBetaEnding {
+  ValidityBetaAction *action;
+  GError *error;
+  GSource *timeout; /* Owned by the main context. */
+} ValidityBetaEnding;
+static void validity_beta_end (FpDevice *device, GError *error);
+
+/* LIGHT is the cleanup state: it runs however the action ends. */
+enum { BETA_SESSION, BETA_CAPTURE, BETA_ABSORB, BETA_SCORE, BETA_LIGHT, BETA_STATES };
 
 static void
 validity_beta_work_free (gpointer data)
@@ -456,7 +468,102 @@ validity_beta_rearm (FpiSsm *ssm)
   FpiDeviceValidity0088 *self = FPI_DEVICE_VALIDITY_0088 (fpi_ssm_get_device (ssm));
   g_assert (self->acquisition_ssm == NULL && self->native_open == action->open && action->features == NULL);
   action->open->acquisition_spent = FALSE;
-  fpi_ssm_jump_to_state (ssm, BETA_CAPTURE);
+  fpi_ssm_jump_to_state (ssm, BETA_SESSION);
+}
+
+/* Whether the action's client or its reader has gone, whatever came of it. */
+static gboolean
+validity_beta_over (FpDevice *device, const ValidityBetaAction *action, GError **error)
+{
+  gboolean removed;
+  g_object_get (device, "removed", &removed, NULL);
+  if (!removed)
+    return g_cancellable_set_error_if_cancelled (action->cancel, error);
+  g_propagate_error (error, fpi_device_error_new (FP_DEVICE_ERROR_REMOVED));
+  return TRUE;
+}
+
+/* Before the machine sleeps, an action with nothing running on the reader
+ * parks here, its light off. It keeps everything it has, such as accepted
+ * enrollment views. Nothing can wake a parked action for a cancellation or a
+ * removal that came before, so those end it here. */
+static void
+validity_beta_park (FpiSsm *ssm)
+{
+  ValidityBetaAction *action = fpi_ssm_get_data (ssm);
+  FpDevice *device = fpi_ssm_get_device (ssm);
+  FpiDeviceValidity0088 *self = FPI_DEVICE_VALIDITY_0088 (device);
+  GError *error = NULL;
+  if (validity_beta_over (device, action, &error))
+    {
+      fpi_ssm_mark_failed (ssm, error);
+      return;
+    }
+  self->suspend_pending = FALSE;
+  self->parked = ssm;
+  self->native_open->session_stale = TRUE;
+  fpi_device_report_finger_status (device, FP_FINGER_STATUS_NONE);
+  fpi_device_suspend_complete (device, NULL);
+}
+
+/* Let a parked action go on, or end it with `error`. */
+static void
+validity_beta_unpark (FpiDeviceValidity0088 *self, GError *error)
+{
+  FpiSsm *ssm = g_steal_pointer (&self->parked);
+  if (error)
+    fpi_ssm_mark_failed (ssm, error);
+  else
+    fpi_ssm_jump_to_state (ssm, BETA_SESSION);
+}
+
+/* libfprint calls this only while an action runs. */
+void
+validity_suspend (FpDevice *device)
+{
+  FpiDeviceValidity0088 *self = FPI_DEVICE_VALIDITY_0088 (device);
+  if (self->action_ssm == NULL)
+    {
+      /* The action has ended and only its report is outstanding. */
+      fpi_device_suspend_complete (device, NULL);
+      return;
+    }
+  self->suspend_pending = TRUE;
+  validity_acquisition_interrupt_wait (self);
+}
+
+void
+validity_resume (FpDevice *device)
+{
+  FpiDeviceValidity0088 *self = FPI_DEVICE_VALIDITY_0088 (device);
+  fpi_device_resume_complete (device, NULL);
+  if (self->parked)
+    validity_beta_unpark (self, NULL);
+}
+
+/* The acquisition ends itself on the action's cancellable, which libfprint
+ * cancels first; a parked action has nothing running to notice it. */
+void
+validity_cancel (FpDevice *device)
+{
+  FpiDeviceValidity0088 *self = FPI_DEVICE_VALIDITY_0088 (device);
+  if (self->parked)
+    validity_beta_unpark (self, NULL);
+}
+
+/* libfprint never resumes a removed device, and reports the removal only once
+ * the action ends. */
+void
+validity_removed (FpDevice *device)
+{
+  FpiDeviceValidity0088 *self = FPI_DEVICE_VALIDITY_0088 (device);
+  if (self->parked)
+    validity_beta_unpark (self, fpi_device_error_new (FP_DEVICE_ERROR_REMOVED));
+  else if (self->ending)
+    {
+      g_source_destroy (self->ending->timeout);
+      validity_beta_end (device, fpi_device_error_new (FP_DEVICE_ERROR_REMOVED));
+    }
 }
 
 /* Accept the checked enrollment view, or report a retry for it, then rearm the
@@ -490,7 +597,47 @@ validity_beta_enroll_step (FpiSsm *ssm, const ValidityBetaRefusal *refused)
     }
   if (refused)
     fpi_device_enroll_progress (device, work->view, NULL, validity_beta_retry_new (refused));
-  validity_beta_rearm (ssm);
+  /* Windows does not signal an image it refused before matching. */
+  if (refused && refused->attempt)
+    validity_start_light (ssm, VALIDITY_LIGHT_REFUSED, validity_beta_rearm);
+  else
+    validity_beta_rearm (ssm);
+}
+
+/* The reader's light shows how the action ended. The scan light stays on after
+ * a retry, as its client asks again at once, and after an identification with
+ * nothing to compare against, which fprintd runs before a first enrollment.
+ * After a failure the reader's state is unknown, so nothing more is sent. */
+static void
+validity_beta_light (FpiSsm *ssm)
+{
+  ValidityBetaAction *action = fpi_ssm_get_data (ssm);
+  const ValidityBetaWork *work = action->work;
+  GError *error = fpi_ssm_get_error (ssm);
+  if (g_error_matches (error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
+    validity_start_light (ssm, VALIDITY_LIGHT_OFF, fpi_ssm_next_state);
+  else if (error || (!work->enrolling && (work->refused || work->n_prints == 0)))
+    fpi_ssm_next_state (ssm);
+  else
+    validity_start_light (ssm, work->enrolling || work->match >= 0 ? VALIDITY_LIGHT_ACCEPTED : VALIDITY_LIGHT_REFUSED,
+                          fpi_ssm_next_state);
+}
+
+/* A verification or identification has its result. One that needs a retry
+ * waits for the next touch itself while the machine is going to sleep, since
+ * libfprint would refuse the client's new request until it wakes. */
+static void
+validity_beta_verified (FpiSsm *ssm)
+{
+  ValidityBetaAction *action = fpi_ssm_get_data (ssm);
+  if (action->work->refused && FPI_DEVICE_VALIDITY_0088 (fpi_ssm_get_device (ssm))->suspend_pending)
+    {
+      action->work->refused = NULL;
+      action->work->scored = FALSE;
+      validity_beta_rearm (ssm);
+    }
+  else
+    fpi_ssm_mark_completed (ssm);
 }
 
 static void
@@ -506,7 +653,7 @@ validity_beta_scored (GObject *source, GAsyncResult *result, gpointer data)
   if (!error) g_cancellable_set_error_if_cancelled (action->cancel, &error);
   if (error) fpi_ssm_mark_failed (ssm, error);
   else if (action->work->enrolling) validity_beta_enroll_step (ssm, action->work->refused);
-  else fpi_ssm_mark_completed (ssm);
+  else validity_beta_verified (ssm);
 }
 
 static void
@@ -515,20 +662,38 @@ validity_beta_state (FpiSsm *ssm, FpDevice *device)
   ValidityBetaAction *action = fpi_ssm_get_data (ssm);
   ValidityBetaWork *work = action->work;
   GError *error = NULL;
+  int state = fpi_ssm_get_cur_state (ssm);
+  if (state == BETA_LIGHT)
+    {
+      validity_beta_light (ssm);
+      return;
+    }
   if (g_cancellable_set_error_if_cancelled (action->cancel, &error))
     goto fail;
-  switch (fpi_ssm_get_cur_state (ssm))
+  if (state <= BETA_CAPTURE && FPI_DEVICE_VALIDITY_0088 (device)->suspend_pending)
     {
+      validity_start_light (ssm, VALIDITY_LIGHT_OFF, validity_beta_park);
+      return;
+    }
+  switch (state)
+    {
+    case BETA_SESSION:
+      if (action->open->session_stale || validity_session_slept (action->open))
+        validity_start_session_replacement (ssm);
+      else
+        fpi_ssm_next_state (ssm);
+      return;
     case BETA_CAPTURE:
       if (validity_start_native_acquisition (ssm, &action->features, &action->outcome, &error)) return;
       break;
     case BETA_ABSORB:
       {
         const ValidityBetaRefusal *refused = NULL;
-        if (action->outcome == VALIDITY_ACQUISITION_NO_IMAGE)
+        if (action->outcome == VALIDITY_ACQUISITION_NO_IMAGE || action->outcome == VALIDITY_ACQUISITION_INTERRUPTED)
           {
             /* Nothing was captured and the reader's capture is finished: wait
-             * for the next placement in the same action. */
+             * for the next placement in the same action, after a sleep if one
+             * interrupted this. */
             validity_beta_rearm (ssm);
             return;
           }
@@ -546,7 +711,7 @@ validity_beta_state (FpiSsm *ssm, FpDevice *device)
             /* A refused capture ends verification or identification cleanly
              * with a retry report, as a refused enrollment touch is retried. */
             work->refused = refused;
-            if (refused) fpi_ssm_mark_completed (ssm);
+            if (refused) validity_beta_verified (ssm);
             else fpi_ssm_next_state (ssm);
             return;
           }
@@ -583,14 +748,17 @@ validity_beta_drained (const GError *error)
   return error == NULL || g_error_matches (error, G_IO_ERROR, G_IO_ERROR_CANCELLED);
 }
 
+/* Report the action's result; `action` ends here. */
 static void
-validity_beta_done (FpiSsm *ssm, FpDevice *device, GError *error)
+validity_beta_report (FpDevice *device, ValidityBetaAction *action, GError *error)
 {
-  ValidityBetaAction *action = fpi_ssm_get_data (ssm);
-  g_assert (FPI_DEVICE_VALIDITY_0088 (device)->native_open == action->open &&
-            fpi_device_get_current_action (device) == action->action &&
-            fpi_device_get_cancellable (device) == action->cancel);
-  if (!error) g_cancellable_set_error_if_cancelled (action->cancel, &error);
+  FpiDeviceValidity0088 *self = FPI_DEVICE_VALIDITY_0088 (device);
+  if (g_error_matches (error, G_USB_DEVICE_ERROR, G_USB_DEVICE_ERROR_NO_DEVICE))
+    {
+      g_clear_error (&error);
+      error = fpi_device_error_new (FP_DEVICE_ERROR_REMOVED);
+    }
+  if (!error) validity_beta_over (device, action, &error);
   if (action->work->enrolling)
     {
       FpPrint *print = NULL;
@@ -634,6 +802,50 @@ validity_beta_done (FpiSsm *ssm, FpDevice *device, GError *error)
   validity_beta_work_free (action->work);
   g_object_unref (action->cancel);
   g_free (action);
+  if (self->suspend_pending)
+    {
+      /* The action ended by itself before it could park. */
+      self->suspend_pending = FALSE;
+      fpi_device_suspend_complete (device, NULL);
+    }
+}
+
+/* End the action that waited: with `error`, or with its own. */
+static void
+validity_beta_end (FpDevice *device, GError *error)
+{
+  g_autofree ValidityBetaEnding *ending = g_steal_pointer (&FPI_DEVICE_VALIDITY_0088 (device)->ending);
+  if (error)
+    g_error_free (ending->error);
+  validity_beta_report (device, ending->action, error ? error : ending->error);
+}
+
+static void
+validity_beta_not_removed (FpDevice *device, gpointer data)
+{
+  (void) data;
+  validity_beta_end (device, NULL);
+}
+
+static void
+validity_beta_done (FpiSsm *ssm, FpDevice *device, GError *error)
+{
+  ValidityBetaAction *action = fpi_ssm_get_data (ssm);
+  FpiDeviceValidity0088 *self = FPI_DEVICE_VALIDITY_0088 (device);
+  gboolean removed;
+  g_assert (self->action_ssm == ssm && self->parked == NULL && self->native_open == action->open &&
+            fpi_device_get_current_action (device) == action->action &&
+            fpi_device_get_cancellable (device) == action->cancel);
+  self->action_ssm = NULL;
+  g_object_get (device, "removed", &removed, NULL);
+  if (removed || !validity_transfer_failed (error))
+    {
+      validity_beta_report (device, action, error);
+      return;
+    }
+  self->ending = g_new (ValidityBetaEnding, 1);
+  *self->ending = (ValidityBetaEnding) { action, error,
+    fpi_device_add_timeout (device, VALIDITY_BETA_REMOVAL_MS, validity_beta_not_removed, NULL, NULL) };
 }
 
 static void
@@ -699,8 +911,9 @@ validity_beta_start (FpDevice *device)
   action->action = kind;
   action->cancel = g_object_ref (fpi_device_get_cancellable (device));
   action->work = work;
-  FpiSsm *parent = fpi_ssm_new (device, validity_beta_state, BETA_STATES);
+  FpiSsm *parent = fpi_ssm_new_full (device, validity_beta_state, BETA_STATES, BETA_LIGHT, "biometric-action");
   fpi_ssm_set_data (parent, action, NULL);
+  self->action_ssm = parent;
   fpi_ssm_start (parent, validity_beta_done);
 }
 

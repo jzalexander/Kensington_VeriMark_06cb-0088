@@ -82,6 +82,7 @@ G_DECLARE_FINAL_TYPE (FpiDeviceValidity0088, fpi_device_validity_0088, FPI, DEVI
 #define VALIDITY_OP_FINGER_STATE       0x17
 /* `05 02 00`: Windows' DeviceReset after a capture failure (RECONCILED §2.10). */
 #define VALIDITY_OP_DEVICE_RESET       0x05
+#define VALIDITY_OP_LIGHT              0x39
 #define VALIDITY_OP_CAPTURE_PROGRAM    0x02
 #define VALIDITY_OP_UNKNOWN_75         0x75
 #define VALIDITY_OP_FLASH_ERASE        0x3F
@@ -281,9 +282,12 @@ guint8 *validity_build_flash_sign_command  (guint8        partition_id,
 
 #endif /* VALIDITY0088_RESEARCH */
 
-/* Fixed known-good blue-ready LED command for native preparation. */
-guint8 *validity_build_enroll_scan_setup_command (gsize   *out_len,
-                                                  GError **error);
+/* What the reader's light shows, with Windows' programs. ACCEPTED is a match
+ * or a finished enrollment, REFUSED a no-match or a refused enrollment touch. */
+typedef enum { VALIDITY_LIGHT_SCAN, VALIDITY_LIGHT_ACCEPTED, VALIDITY_LIGHT_REFUSED,
+               VALIDITY_LIGHT_OFF } ValidityLight;
+#define VALIDITY_LIGHT_REFUSED_MS 750
+guint8 *validity_build_light_command (ValidityLight light, gsize *out_len);
 
 /* Internal encrypted app-data exchange helpers (validity.c). These route
  * through validity_usb_write(), which enforces the 06cb:0088 defensive
@@ -390,3 +394,12 @@ typedef enum {
   VALIDITY_PHASE_TLS_HANDSHAKE,   /* ClientHello → ... → Finished */
   VALIDITY_PHASE_APP_DATA,        /* Encrypted session active */
 } ValidityPhase;
+
+/* OPEN makes a session; a biometric action replaces one the machine slept
+ * through. */
+static inline gboolean
+validity_action_makes_session (FpiDeviceAction action)
+{
+  return action == FPI_DEVICE_ACTION_OPEN || action == FPI_DEVICE_ACTION_ENROLL ||
+         action == FPI_DEVICE_ACTION_VERIFY || action == FPI_DEVICE_ACTION_IDENTIFY;
+}

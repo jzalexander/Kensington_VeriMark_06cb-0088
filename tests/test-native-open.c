@@ -358,6 +358,33 @@ response_for (FpiUsbTransfer *t)
   return test_tls_record (&peer,0x17,plain,size);
 }
 
+/* The light a touch or an action ends with: any light program but the scan
+ * one, which belongs to a preparation. Its duration identifies it. */
+static struct { guint32 last; gboolean reply; } test_light;
+static gboolean
+test_light_transfer (FpiUsbTransfer *t)
+{
+  if (t->endpoint == 1)
+    {
+      g_autoptr(GByteArray) plain=test_tls_read_record (&peer,t->buffer,t->length,0x17);
+      guint32 duration=plain->len == 125 ? plain->data[1] | (plain->data[2]<<8) | (plain->data[3]<<16) : 0;
+      if (plain->data[0] != 0x39 || duration == 180000) return FALSE;
+      g_assert_true (duration == 500 || duration == 750 || duration == 1);
+      test_light.last=duration; test_light.reply=TRUE; t->actual_length=t->length;
+    }
+  else if (test_light.reply && t->endpoint == 0x81)
+    {
+      const guint8 ok[2]={0};
+      g_autoptr(GByteArray) response=test_tls_record (&peer,0x17,ok,2);
+      memcpy (t->buffer,response->data,response->len); t->actual_length=response->len;
+      test_light.reply=FALSE;
+    }
+  else return FALSE;
+  g_assert_cmpuint (run.pending, ==, 1); run.pending--;
+  t->callback (t,t->device,t->user_data,NULL);
+  fpi_usb_transfer_unref (t); return TRUE;
+}
+
 static gboolean complete_acquisition_transfer (gpointer data);
 static gboolean
 sim_transfer (FpiUsbTransfer *t)
@@ -730,6 +757,14 @@ complete_acquisition_transfer (gpointer data)
 {
   FpiUsbTransfer *t=data; GError *error=NULL;
   FpiDeviceValidity0088 *self=FPI_DEVICE_VALIDITY_0088 (t->device);
+  if (self->acquisition_ssm == NULL)
+    {
+      /* Between acquisitions the action only sets the light. */
+      if (sim) { run.pending--; t->actual_length=t->length; return sim_transfer (t); }
+      gboolean light=test_light_transfer (t);
+      g_assert_true (light);
+      return G_SOURCE_REMOVE;
+    }
   g_assert_true (self->native_open == acquisition.open);
   g_assert_true (self->calibration_state == acquisition.calibration);
   ValidityCalibrationView view;
@@ -1532,6 +1567,7 @@ exercise_beta (FpDevice *device)
               beta_case = BETA_TEST_WRONG;
               g_assert_no_error (beta_error);
               g_assert_true (beta_verify_ok && beta_verify_match);
+              g_assert_cmpuint (test_light.last, ==, 500);
               g_assert_cmpuint (acquisition.destroyed, ==, 2);
               g_assert_cmpuint (acquisition.events, ==, 3);
 

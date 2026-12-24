@@ -26,7 +26,7 @@ driver_hash="$({
     find drivers/validity-0088 -type f -print0 \
         | LC_ALL=C sort -z \
         | xargs -0 sha256sum
-    sha256sum patches/libfprint-meson.patch
+    sha256sum patches/*.patch
 } | sha256sum | cut -d' ' -f1)"
 
 worktree=".work/libfprint-${UPSTREAM_COMMIT:0:12}-${driver_hash:0:12}"
@@ -39,7 +39,7 @@ if [[ ! -d "$worktree/.git" ]]; then
     git -C "$worktree" checkout --quiet --detach FETCH_HEAD
 
     cp -a drivers/validity-0088 "$worktree/libfprint/drivers/"
-    git -C "$worktree" apply "$repo_root/patches/libfprint-meson.patch"
+    git -C "$worktree" apply "$repo_root"/patches/*.patch
 fi
 
 actual_commit="$(git -C "$worktree" rev-parse HEAD)"
@@ -63,11 +63,12 @@ fi
 expected="$(mktemp -d)"
 trap 'rm -rf -- "$expected"' EXIT
 mkdir -p "$expected/libfprint" "$expected/tests"
-for integration in meson.build libfprint/meson.build tests/meson.build; do
+mapfile -t integrations < <(sed -n 's#^+++ b/##p' patches/*.patch)
+for integration in "${integrations[@]}"; do
     git -C "$worktree" show "$UPSTREAM_COMMIT:$integration" > "$expected/$integration"
 done
-git -C "$expected" apply "$repo_root/patches/libfprint-meson.patch"
-for integration in meson.build libfprint/meson.build tests/meson.build; do
+git -C "$expected" apply "$repo_root"/patches/*.patch
+for integration in "${integrations[@]}"; do
     if ! git diff --no-index --quiet -- \
         "$expected/$integration" "$worktree/$integration"; then
         echo "build-driver: prepared integration differs: $worktree/$integration; preserved: $worktree" >&2

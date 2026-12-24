@@ -40,6 +40,11 @@ typedef struct {
    * setup (0x39) before the capture program, as Windows does once its
    * preparation cache is filled (study RECONCILED §2.2 step 4.4). */
   gboolean capture_cached;
+  /* The session cannot be trusted: the machine slept, or replacing it did not
+   * finish. The next action replaces it before it captures. */
+  gboolean session_stale;
+  gint64 sleep_clock; /* validity_sleep_clock when the session was made */
+  gint64 light_until; /* a REFUSED light runs until then; the scan light waits for it */
   gint64 last_capture_us; /* last verify/identify image, for the finger-up wait */
   /* The last scored verify/identify touch (count 0: none). A no-match touch
    * that is the same contact is a finger left resting, reported as
@@ -58,6 +63,12 @@ struct _FpiDeviceValidity0088
   ValidityPhase      phase;
   ValidityNativeOpen *native_open;
   gboolean native_claimed, native_cleanup_failed;
+  /* System sleep. A running action stops waiting for a finger, parks, and
+   * goes on after the resume with a new session. */
+  FpiSsm            *action_ssm; /* Weak; the running biometric action. */
+  FpiSsm            *parked; /* action_ssm while it is parked. */
+  gboolean           suspend_pending; /* libfprint waits for the action to park or end. */
+  struct ValidityBetaEnding *ending; /* A failed action waiting to learn whether the reader left. */
   gboolean beta_enabled; /* Frozen at construction, including enrollment stages. */
   /* Windows' capture sensitivity P (dev+0x64, study L2 §4.2): 100, lowered by
    * 10 for each firmware-flagged bad image; tag 26 encodes 260 - P. */
@@ -72,14 +83,33 @@ struct _FpiDeviceValidity0088
  *   finger lifting mid-capture; the capture is finished on the reader first),
  *   or the firmware flagged the image bad (Windows captures again).
  * - REFUSED_IMAGE: Windows' row-activity test failed (reject reason 7).
- * - TOO_FAST_IMAGE: the firmware flagged the touch too fast (reason 5). */
+ * - TOO_FAST_IMAGE: the firmware flagged the touch too fast (reason 5).
+ * - INTERRUPTED: validity_acquisition_interrupt_wait ended it before an image. */
 typedef enum { VALIDITY_ACQUISITION_IMAGE, VALIDITY_ACQUISITION_NO_IMAGE,
-               VALIDITY_ACQUISITION_REFUSED_IMAGE, VALIDITY_ACQUISITION_TOO_FAST_IMAGE } ValidityAcquisitionOutcome;
+               VALIDITY_ACQUISITION_REFUSED_IMAGE, VALIDITY_ACQUISITION_TOO_FAST_IMAGE,
+               VALIDITY_ACQUISITION_INTERRUPTED } ValidityAcquisitionOutcome;
 
 gboolean validity_start_native_acquisition (FpiSsm *parent,
                                              ValidityFeatureExtractResult **destination,
                                              ValidityAcquisitionOutcome *outcome,
                                              GError **error);
+/* Stop waiting for a finger: a capture whose image is not ready yet is stopped
+ * on the reader and ends INTERRUPTED. One already being read or extracted goes
+ * on to its own outcome. */
+void validity_acquisition_interrupt_wait (FpiDeviceValidity0088 *self);
+gboolean validity_session_slept (const ValidityNativeOpen *open);
+/* A USB transfer failed outright, as it does when the reader is unplugged. */
+gboolean validity_transfer_failed (const GError *error);
+/* Set the light, then call next (ssm). It is only a signal: its status is
+ * ignored, and an unanswered program leaves the session stale, not the action
+ * failed. A failed transfer fails the action: the reader may be gone. */
+void validity_start_light (FpiSsm *ssm, ValidityLight light, void (*next) (FpiSsm *));
+/* Replace the session inside the running action, by the OPEN sequence. */
+void validity_start_session_replacement (FpiSsm *parent);
 void validity_enroll (FpDevice *device);
 void validity_verify (FpDevice *device);
 void validity_identify (FpDevice *device);
+void validity_cancel (FpDevice *device);
+void validity_suspend (FpDevice *device);
+void validity_resume (FpDevice *device);
+void validity_removed (FpDevice *device);

@@ -286,19 +286,22 @@ sudo apt-get install python3 meson ninja-build build-essential libglib2.0-dev \
 ### Build steps
 
 From this repository, run `tools/build-driver`. It selects the pinned upstream
-revision, applies [the integration patch](patches/libfprint-meson.patch), copies
-the current driver sources, and builds in a source-hash-specific directory
+revision, applies the patches in [`patches/`](patches) (the build integration,
+and a libfprint fix for a reader removed during a sleep), copies the current driver sources, and builds in a source-hash-specific directory
 under `.work/`. It prints the resulting `worktree=` and `library=` paths.
-Before refreshing tests or running Meson, it verifies the copied driver and all
-three Meson files against the pinned originals with the integration patch
-applied. A mismatch is reported and the prepared tree is left unchanged for
+Before refreshing tests or running Meson, it verifies the copied driver and the
+patched files against the pinned originals with the patches applied. A mismatch is reported and the prepared tree is left unchanged for
 inspection. This validates only those selected build inputs, not unrelated
 upstream files, the compiler or toolchain, build options, or the final binary's
 identity. Test sources refresh before first setup and on accepted reuse.
 The patch registers the ordinary and UBSan cases only when VeriMark is selected.
 The builder selects their common `validity-0088` suite tag. Individual case and
 suite names remain available. `tools/check` also runs this build after the
-repository and offline tests.
+repository and offline tests, then `tools/test-emulated LIBRARY`: the installed
+`fprintd` with that library on a private bus, against an emulated reader. It
+needs `fprintd`, `dbus-daemon`, `libusb-1.0-0-dev` and Python's GObject
+bindings, takes about a minute, and reaches no real reader. Add
+`--soak 100 --seed 7` for a longer random run.
 
 The maintained build selects VeriMark alone. Its qualified `-fno-fast-math`
 and `-ffp-contract=off` options also apply to co-selected drivers. Confine those
@@ -312,10 +315,10 @@ USB discovery without a fingerprint session. The isolated beta uses registered
 ENROLL, VERIFY and IDENTIFY with explicit process opt-in and the calibrated OPEN
 inputs above. Any clean, drained action, including a non-match or a retry,
 allows another action of any kind on the same OPEN. A print rejected as incompatible before acquisition leaves
-admission unchanged. After an admitted failure or cancellation, complete the
-action, close with a fresh or null cancellable, and start a fresh OPEN; report
+admission unchanged. A cancelled action also leaves the OPEN usable. After an
+admitted failure, complete the action, close with a fresh or null cancellable, and start a fresh OPEN; report
 close errors and do not reuse that instance. Do not repair or erase state to
-retry. A beta enrollment requires four accepted placements with a lift and reposition between them; a
+retry. A beta enrollment takes twelve accepted placements with a lift and reposition between them; a
 refused placement is reported as a retry and taken again. A verification or identification uses one
 placement against the saved host prints. A separately selected attended
 hardware test needs temporary reader access and a private print destination.

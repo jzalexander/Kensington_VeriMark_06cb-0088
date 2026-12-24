@@ -63,6 +63,7 @@ typedef struct {
   guint queued, delivered;
   gboolean stop_half; /* `04` seen, waiting for `52` */
   gboolean finger_up_mode; /* armed with control 0x13 */
+  const TestReaderTouch *contact; /* the touch this capture is about; NULL: none seen yet */
   const TestReaderTouch *absorbed; /* the resting touch a finger-up program ended on */
   gboolean finger_up_blind; /* this finger-up program does not see that touch */
   guint finger_up_programs, state_polls, reboots, full_preparations;
@@ -134,6 +135,49 @@ test_reader_finger_down (TestReader *r, gint64 t)
   return FALSE;
 }
 
+/* The armed capture meets its touch: schedule what the reader raises for it.
+ * A live emulation calls this again when a touch arrives after arming. */
+static void
+test_reader_contact (TestReader *r)
+{
+  if (r->state != TEST_READER_ARMED || r->finger_up_mode || r->contact)
+    return;
+  /* The first touch still down when the reader first looks: one that lifts
+   * sooner is never seen. */
+  const TestReaderTouch *touch = NULL;
+  gint64 contact = 0;
+  for (gsize i = 0; i < r->n_touches && !touch; i++)
+    {
+      contact = MAX (r->armed_at + 110, r->touches[i].down);
+      if (contact < r->touches[i].up)
+        touch = &r->touches[i];
+    }
+  if (!touch)
+    return;
+  r->contact = touch;
+  test_reader_push (r, contact, 2, 0, 0x40, 0x10, 0);
+  test_reader_push (r, contact + 32, 3, 0x40, 1, 0, 0);
+  if (r->control == 0x23)
+    {
+      /* Live (15 captures): progress, then a hold of 0.6–2 s, then image. */
+      test_reader_push (r, contact + 76, 3, 0x41, 3, 0, 0x40);
+      gint64 end = contact + 1800;
+      if (r->assume.enroll_waits_for_lift)
+        end = MIN (end, MAX (touch->up, contact + 600));
+      test_reader_push (r, end, 3, 0x43, 4, 0, 0x41);
+    }
+  else
+    {
+      /* Live: image ready ~20 ms after progress if the finger is still down;
+       * a quicker lift ends the capture without an image. */
+      gint64 ready = contact + 52;
+      if (touch->up > ready)
+        test_reader_push (r, ready, 3, 0x42, 4, 0, 0x40);
+      else
+        test_reader_push (r, touch->up, 3, 0x20, r->assume.lift_reason, 0, 0);
+    }
+}
+
 /* Arm a capture: schedule every status it will raise (live traces). */
 static void
 test_reader_arm (TestReader *r, gint64 now, guint8 control)
@@ -141,6 +185,7 @@ test_reader_arm (TestReader *r, gint64 now, guint8 control)
   r->state = TEST_READER_ARMED;
   r->control = control;
   r->armed_at = now;
+  r->contact = NULL;
   r->queued = r->delivered = 0;
   r->finger_up_mode = control == 0x13;
   test_reader_push (r, now + 1, 0, 0, 0, 0, 0);
@@ -165,32 +210,7 @@ test_reader_arm (TestReader *r, gint64 now, guint8 control)
       return;
     }
   r->captures++;
-  if (!touch)
-    return;
-  gint64 contact = MAX (now + 110, touch->down);
-  if (contact >= touch->up)
-    return; /* the finger left before the reader saw it */
-  test_reader_push (r, contact, 2, 0, 0x40, 0x10, 0);
-  test_reader_push (r, contact + 32, 3, 0x40, 1, 0, 0);
-  if (control == 0x23)
-    {
-      /* Live (15 captures): progress, then a hold of 0.6–2 s, then image. */
-      test_reader_push (r, contact + 76, 3, 0x41, 3, 0, 0x40);
-      gint64 end = contact + 1800;
-      if (r->assume.enroll_waits_for_lift)
-        end = MIN (end, MAX (touch->up, contact + 600));
-      test_reader_push (r, end, 3, 0x43, 4, 0, 0x41);
-    }
-  else
-    {
-      /* Live: image ready ~20 ms after progress if the finger is still down;
-       * a quicker lift ends the capture without an image. */
-      gint64 ready = contact + 52;
-      if (touch->up > ready)
-        test_reader_push (r, ready, 3, 0x42, 4, 0, 0x40);
-      else
-        test_reader_push (r, touch->up, 3, 0x20, r->assume.lift_reason, 0, 0);
-    }
+  test_reader_contact (r);
 }
 
 /* Next status, if one is ready by `deadline`; advances the reader state. */
@@ -275,7 +295,8 @@ test_reader_command (TestReader *r, gint64 now, const guint8 *cmd, gsize len, gu
             /* Study §2.6: status, length, 12-byte header, 8064 pixels. */
             guint32 n = 12 + 8064;
             reply[2] = n & 0xff; reply[3] = (n >> 8) & 0xff;
-            memset (reply + 6, 0x80, n);
+            memset (reply + 6, 0, 12);
+            memset (reply + 18, 0x80, n - 12);
             r->state = TEST_READER_IDLE;
             r->finger_up_mode = FALSE;
             return 6 + n;

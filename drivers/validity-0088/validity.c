@@ -25,6 +25,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 gboolean
@@ -827,11 +828,11 @@ validity_start_calibration_preparation (FpiSsm *parent,
       return FALSE;
     }
   self = FPI_DEVICE_VALIDITY_0088 (device);
-  if (fpi_device_get_current_action (device) != FPI_DEVICE_ACTION_OPEN ||
+  if (!validity_action_makes_session (fpi_device_get_current_action (device)) ||
       self->phase != VALIDITY_PHASE_APP_DATA || !self->session.cipher_active)
     {
       g_set_error_literal (error, G_IO_ERROR, G_IO_ERROR_NOT_INITIALIZED,
-                           "calibration preparation requires OPEN with established TLS");
+                           "calibration preparation requires a session being made, with established TLS");
       return FALSE;
     }
   if (self->calibration_ssm != NULL || self->calibration_state != NULL)
@@ -1040,11 +1041,11 @@ static void
 validity_native_open_done (FpiSsm *ssm, FpDevice *device, GError *error)
 {
   FpiDeviceValidity0088 *self = FPI_DEVICE_VALIDITY_0088 (device);
+  (void) ssm;
   if (self->native_open != NULL)
     {
-      g_assert (self->native_open->parent == ssm);
-      self->native_open->parent = NULL;
-      g_assert (self->native_open->tls_child == NULL && self->calibration_ssm == NULL);
+      g_assert (self->native_open->parent == NULL && self->native_open->tls_child == NULL &&
+                self->calibration_ssm == NULL);
     }
   if (error != NULL)
     {
@@ -1062,6 +1063,32 @@ validity_native_open_done (FpiSsm *ssm, FpDevice *device, GError *error)
       validity_native_discard (self);
     }
   fpi_device_open_complete (device, error);
+}
+
+/* Microseconds the machine has spent asleep: only CLOCK_BOOTTIME counts them.
+ * libfprint does not tell a driver about a sleep while no action runs. */
+static gint64
+validity_sleep_clock (void)
+{
+  struct timespec running, boot;
+  clock_gettime (CLOCK_MONOTONIC, &running);
+  clock_gettime (CLOCK_BOOTTIME, &boot);
+  return (boot.tv_sec - running.tv_sec) * G_USEC_PER_SEC + (boot.tv_nsec - running.tv_nsec) / 1000;
+}
+
+gboolean
+validity_session_slept (const ValidityNativeOpen *open)
+{
+  /* The margin covers a delay between the two clock reads; exceeding it
+   * without a sleep only costs a new session. */
+  return validity_sleep_clock () - open->sleep_clock > G_USEC_PER_SEC / 10;
+}
+
+gboolean
+validity_transfer_failed (const GError *error)
+{
+  return error != NULL && error->domain == G_USB_DEVICE_ERROR &&
+         error->code != G_USB_DEVICE_ERROR_TIMED_OUT && error->code != G_USB_DEVICE_ERROR_CANCELLED;
 }
 
 static void
@@ -1105,6 +1132,11 @@ validity_native_open_state (FpiSsm *ssm, FpDevice *device)
   GError *error = NULL;
   if (state == NATIVE_RELEASE)
     {
+      if (context != NULL)
+        {
+          context->parent = NULL;
+          context->session_stale = fpi_ssm_get_error (ssm) != NULL;
+        }
       fpi_ssm_next_state (ssm);
       return;
     }
@@ -1129,7 +1161,10 @@ validity_native_open_state (FpiSsm *ssm, FpDevice *device)
       else if (!g_usb_device_claim_interface (fpi_device_get_usb_device (device), 0, 0, &error))
         break;
       else
-        self->native_claimed = TRUE;
+        {
+          self->native_claimed = TRUE;
+          context->sleep_clock = validity_sleep_clock ();
+        }
       if (error == NULL)
         fpi_ssm_next_state (ssm);
       break;
@@ -1159,7 +1194,7 @@ validity_native_open_state (FpiSsm *ssm, FpDevice *device)
       if ((context->prepared && self->calibration_state == NULL) || !self->session.cipher_active)
         error = g_error_new_literal (G_IO_ERROR, G_IO_ERROR_FAILED, "native OPEN has no complete baseline");
       else
-        fpi_ssm_mark_completed (ssm);
+        fpi_ssm_next_state (ssm);
       break;
     default:
       {
@@ -1187,8 +1222,10 @@ validity_native_open_state (FpiSsm *ssm, FpDevice *device)
     fpi_ssm_mark_failed (ssm, error);
 }
 
-static void
-validity_session_open (FpDevice *device)
+/* The one sequence that makes a session: reset, claim, plaintext setup, TLS
+ * and calibration. */
+static FpiSsm *
+validity_session_ssm (FpDevice *device)
 {
   FpiDeviceValidity0088 *self = FPI_DEVICE_VALIDITY_0088 (device);
   validity_session_clear (&self->session);
@@ -1197,7 +1234,26 @@ validity_session_open (FpDevice *device)
   FpiSsm *parent = fpi_ssm_new_full (device, validity_native_open_state,
                                    NATIVE_NUM_STATES, NATIVE_RELEASE, "native-open");
   if (self->native_open != NULL) self->native_open->parent = parent;
-  fpi_ssm_start (parent, validity_native_open_done);
+  return parent;
+}
+
+/* The reader starts over, so nothing it was told or did before counts. The
+ * credentials, capture resources and last touch stay. On failure the session
+ * stays stale; the handle and context stay for the action's client to close. */
+void
+validity_start_session_replacement (FpiSsm *parent)
+{
+  FpDevice *device = fpi_ssm_get_device (parent);
+  FpiDeviceValidity0088 *self = FPI_DEVICE_VALIDITY_0088 (device);
+  g_assert (self->acquisition_ssm == NULL && self->native_open->parent == NULL);
+  self->native_open->session_stale = TRUE;
+  self->native_open->capture_cached = FALSE;
+  self->native_open->last_capture_us = self->native_open->light_until = 0;
+  GError *error = validity_native_release_claim (device, NULL);
+  if (error != NULL)
+    fpi_ssm_mark_failed (parent, error);
+  else
+    fpi_ssm_start_subsm (parent, validity_session_ssm (device));
 }
 
 static void
@@ -1208,6 +1264,61 @@ validity_close (FpDevice *device)
   validity_native_discard (self);
   /* Public close completes handle cleanup after these driver-owned resources. */
   fpi_device_close_complete (device, error);
+}
+
+typedef struct { FpiSsm *ssm; ValidityLight light; void (*next) (FpiSsm *); } ValidityLightOperation;
+
+static void
+validity_light_reply (FpDevice *device, FpiSsm *ssm, const guint8 *plain, gsize size)
+{
+  (void) device; (void) plain; (void) size;
+  fpi_ssm_mark_completed (ssm);
+}
+
+static void
+validity_light_state (FpiSsm *ssm, FpDevice *device)
+{
+  ValidityLightOperation *operation = fpi_ssm_get_data (ssm);
+  gsize length;
+  g_autofree guint8 *command = validity_build_light_command (operation->light, &length);
+  validity_ssm_exchange_full (ssm, device, "light", command, length, validity_light_reply, TRUE);
+}
+
+static void
+validity_light_done (FpiSsm *ssm, FpDevice *device, GError *error)
+{
+  ValidityLightOperation *operation = fpi_ssm_get_data (ssm);
+  ValidityNativeOpen *open = FPI_DEVICE_VALIDITY_0088 (device)->native_open;
+  if (error != NULL)
+    {
+      fp_dbg ("light not set: %s", error->message);
+      open->session_stale = TRUE;
+      if (validity_transfer_failed (error))
+        {
+          fpi_ssm_mark_failed (operation->ssm, error);
+          return;
+        }
+      g_error_free (error);
+    }
+  else if (operation->light == VALIDITY_LIGHT_REFUSED)
+    open->light_until = g_get_monotonic_time () + VALIDITY_LIGHT_REFUSED_MS * G_TIME_SPAN_MILLISECOND;
+  operation->next (operation->ssm);
+}
+
+void
+validity_start_light (FpiSsm *ssm, ValidityLight light, void (*next) (FpiSsm *))
+{
+  FpDevice *device = fpi_ssm_get_device (ssm);
+  if (FPI_DEVICE_VALIDITY_0088 (device)->native_open->session_stale)
+    {
+      next (ssm);
+      return;
+    }
+  ValidityLightOperation *operation = g_new (ValidityLightOperation, 1);
+  *operation = (ValidityLightOperation) { ssm, light, next };
+  FpiSsm *child = fpi_ssm_new (device, validity_light_state, 1);
+  fpi_ssm_set_data (child, operation, g_free);
+  fpi_ssm_start (child, validity_light_done);
 }
 
 static void validity_start_native_session_prep (FpiSsm *parent);
@@ -1225,6 +1336,8 @@ typedef struct {
   ValidityFeatureExtractResult **destination, *result;
   ValidityExtractionWork *pixels;
   GCancellable *cancellable;
+  GCancellable *wait; /* ends a wait for the finger: cancelled with the action, or for a sleep */
+  gulong wait_chain;
   ValidityAcquisitionOutcome *outcome;
   gint64 wait_start, finish_until, read_until;
   gint64 loop_deadline; /* verify/identify: 2 s from first contact; 0 = none */
@@ -1289,6 +1402,8 @@ validity_acquisition_free (gpointer data)
   if (operation->pixels != NULL) validity_extraction_work_free (operation->pixels);
   validity_feature_extract_result_free (operation->result);
   g_clear_error (&operation->failure);
+  g_cancellable_disconnect (operation->cancellable, operation->wait_chain);
+  g_clear_object (&operation->wait);
   g_clear_object (&operation->cancellable);
   OPENSSL_cleanse (operation, sizeof (*operation));
   g_free (operation);
@@ -1345,13 +1460,13 @@ static void validity_acquisition_reboot (FpiSsm *ssm, GError *failure);
 
 static void validity_acquisition_finish (FpiSsm *ssm, guint step);
 
-/* An interrupt wait ended by cancellation (or completed after it): re-enter
- * the state, whose entry finishes an armed capture before failing. */
+/* An interrupt wait ended early (or completed after that): re-enter the
+ * state, whose entry finishes an armed capture first. */
 static gboolean
-validity_acquisition_cancelled (FpDevice *device, FpiSsm *ssm, GError *error)
+validity_acquisition_wait_ended (FpDevice *device, FpiSsm *ssm, GError *error)
 {
   ValidityAcquisition *operation = fpi_ssm_get_data (ssm);
-  if (!g_cancellable_is_cancelled (operation->cancellable) ||
+  if (!g_cancellable_is_cancelled (operation->wait) ||
       (error != NULL && !g_error_matches (error, G_IO_ERROR, G_IO_ERROR_CANCELLED)))
     return FALSE;
   (void) device;
@@ -1406,7 +1521,7 @@ validity_finger_up_event (FpiUsbTransfer *transfer, FpDevice *device, gpointer d
   fp_dbg ("native finger-up event: length %" G_GSSIZE_FORMAT " %02x %02x %02x %02x %02x %s", n,
           n > 0 ? e[0] : 0, n > 1 ? e[1] : 0, n > 2 ? e[2] : 0, n > 3 ? e[3] : 0, n > 4 ? e[4] : 0,
           error ? error->message : "ok");
-  if (validity_acquisition_cancelled (device, ssm, error))
+  if (validity_acquisition_wait_ended (device, ssm, error))
     return;
   if (error == NULL && (n <= 0 || n > transfer->length))
     error = g_error_new_literal (G_IO_ERROR, G_IO_ERROR_INVALID_DATA, "native finger-up event extent refused");
@@ -1481,7 +1596,7 @@ validity_acquisition_event (FpiUsbTransfer *transfer, FpDevice *device, gpointer
             n > 0 ? e[0] : 0, n > 1 ? e[1] : 0, n > 2 ? e[2] : 0, n > 3 ? e[3] : 0, n > 4 ? e[4] : 0,
             error ? error->message : "ok");
   }
-  if (validity_acquisition_cancelled (device, ssm, error))
+  if (validity_acquisition_wait_ended (device, ssm, error))
     return;
   if (error == NULL && (transfer->actual_length <= 0 || transfer->actual_length > transfer->length))
     error = g_error_new_literal (G_IO_ERROR, G_IO_ERROR_INVALID_DATA, "native finger event extent refused");
@@ -1550,7 +1665,7 @@ validity_acquisition_interrupt (FpiSsm *ssm, FpDevice *device)
     }
   FpiUsbTransfer *transfer = fpi_usb_transfer_new (device);
   fpi_usb_transfer_fill_interrupt (transfer, VALIDITY_EP_INT_IN, 64);
-  fpi_usb_transfer_submit (transfer, timeout, operation->cancellable,
+  fpi_usb_transfer_submit (transfer, timeout, operation->wait,
                            validity_acquisition_event, ssm);
 }
 
@@ -1664,8 +1779,15 @@ validity_acquisition_finish_reply (FpDevice *device, FpiSsm *ssm, const guint8 *
         }
       break;
     case FINISH_READ: operation->finish_step = FINISH_STOP; break;
-    case FINISH_STOP: operation->finish_step = FINISH_STOP_END; break;
-    case FINISH_STOP_END: operation->armed = FALSE; operation->finish_step = FINISH_DONE; break;
+    case FINISH_STOP: case FINISH_STOP_END:
+      /* 0412: nothing was left to stop. After any other refusal the program
+       * may still be armed, and arming over it takes the reader off the bus. */
+      if (status != 0 && status != 0x0412)
+        operation->open->session_stale = TRUE;
+      if (operation->finish_step == FINISH_STOP_END)
+        operation->armed = FALSE;
+      operation->finish_step = operation->finish_step == FINISH_STOP ? FINISH_STOP_END : FINISH_DONE;
+      break;
     case FINISH_REBOOT:
       fpi_ssm_mark_failed (ssm, g_steal_pointer (&operation->failure));
       return;
@@ -1718,6 +1840,17 @@ validity_acquisition_state (FpiSsm *ssm, FpDevice *device)
         fpi_ssm_mark_failed (ssm, g_error_new_literal (G_IO_ERROR, G_IO_ERROR_CANCELLED, "native acquisition cancelled"));
       return;
     }
+  /* Interrupted before the image was ready: stopped the same way, but it is
+   * an outcome, not a failure. */
+  if (state <= ACQUIRE_WAIT && g_cancellable_is_cancelled (operation->wait))
+    {
+      operation->ended = VALIDITY_ACQUISITION_INTERRUPTED;
+      if (operation->armed)
+        validity_acquisition_finish (ssm, FINISH_STOP);
+      else
+        fpi_ssm_jump_to_state (ssm, ACQUIRE_RELEASE);
+      return;
+    }
   g_autofree guint8 *packet = NULL;
   gsize length = 0;
   switch (state)
@@ -1752,7 +1885,7 @@ validity_acquisition_state (FpiSsm *ssm, FpDevice *device)
             {
               FpiUsbTransfer *transfer = fpi_usb_transfer_new (device);
               fpi_usb_transfer_fill_interrupt (transfer, VALIDITY_EP_INT_IN, 64);
-              fpi_usb_transfer_submit (transfer, 0, operation->cancellable, validity_finger_up_event, ssm);
+              fpi_usb_transfer_submit (transfer, 0, operation->wait, validity_finger_up_event, ssm);
               return;
             }
           default: break; /* the poll */
@@ -1806,8 +1939,14 @@ validity_acquisition_state (FpiSsm *ssm, FpDevice *device)
           case FINISH_STOP_END: command = stop_end; break;
           case FINISH_REBOOT: command = reboot; size = sizeof reboot; break;
           default:
-            /* After a finger-up wait the acquisition goes on to its capture. */
-            if (operation->finger_up_step != FINGER_UP_DONE)
+            /* After a finger-up wait the acquisition goes on to its capture,
+             * unless the wait was not stopped: a new session comes first. */
+            if (operation->finger_up_step != FINGER_UP_DONE && operation->open->session_stale)
+              {
+                operation->ended = VALIDITY_ACQUISITION_NO_IMAGE;
+                fpi_ssm_jump_to_state (ssm, ACQUIRE_RELEASE);
+              }
+            else if (operation->finger_up_step != FINGER_UP_DONE)
               {
                 operation->finger_up_step = FINGER_UP_DONE;
                 fpi_ssm_jump_to_state (ssm, ACQUIRE_PREPARE);
@@ -1839,6 +1978,20 @@ validity_acquisition_state (FpiSsm *ssm, FpDevice *device)
       state == ACQUIRE_IMAGE ? validity_acquisition_image : validity_acquisition_ack,
       state == ACQUIRE_IMAGE);
   if (packet) OPENSSL_cleanse (packet, length);
+}
+
+static void
+validity_acquisition_end_wait (GCancellable *cancellable, gpointer wait)
+{
+  (void) cancellable;
+  g_cancellable_cancel (wait);
+}
+
+void
+validity_acquisition_interrupt_wait (FpiDeviceValidity0088 *self)
+{
+  if (self->acquisition_ssm != NULL)
+    g_cancellable_cancel (((ValidityAcquisition *) fpi_ssm_get_data (self->acquisition_ssm))->wait);
 }
 
 gboolean
@@ -1885,6 +2038,9 @@ validity_start_native_acquisition (FpiSsm *parent, ValidityFeatureExtractResult 
   operation->destination = destination;
   operation->outcome = outcome;
   operation->cancellable = g_object_ref (fpi_device_get_cancellable (device));
+  operation->wait = g_cancellable_new ();
+  operation->wait_chain = g_cancellable_connect (operation->cancellable,
+      G_CALLBACK (validity_acquisition_end_wait), g_object_ref (operation->wait), g_object_unref);
   operation->finger_up_step = action != FPI_DEVICE_ACTION_ENROLL && self->native_open->last_capture_us != 0 &&
                               g_get_monotonic_time () - self->native_open->last_capture_us < VALIDITY_FINGER_UP_WINDOW_US ?
                               FINGER_UP_PROGRAM : FINGER_UP_DONE;
@@ -1929,7 +2085,6 @@ validity_session_prep_run_state (FpiSsm *ssm, FpDevice *device)
   g_autofree guint8 *command = NULL;
   guint8 opcode = 0;
   gsize length = 1;
-  GError *error = NULL;
   ValidityAsyncRecvCb callback = NULL;
   const gchar *label = NULL;
 
@@ -1975,8 +2130,16 @@ validity_session_prep_run_state (FpiSsm *ssm, FpDevice *device)
       callback = validity_sensor_info_response_cb;
       break;
     case PREP_S_SCAN_SETUP:
-      label = "enroll-scan-setup";
-      command = validity_build_enroll_scan_setup_command (&length, &error);
+      {
+        gint64 remaining = self->native_open->light_until - g_get_monotonic_time ();
+        if (remaining > 0)
+          {
+            fpi_ssm_jump_to_state_delayed (ssm, PREP_S_SCAN_SETUP, (remaining + 999) / 1000);
+            return;
+          }
+        label = "light-scan";
+        command = validity_build_light_command (VALIDITY_LIGHT_SCAN, &length);
+      }
       break;
     case PREP_S_HOSTPART:
       label = "enroll-hostpart";
@@ -1986,7 +2149,6 @@ validity_session_prep_run_state (FpiSsm *ssm, FpDevice *device)
     case PREP_NUM_STATES:
       g_assert_not_reached ();
     }
-  if (error != NULL) { fpi_ssm_mark_failed (ssm, error); return; }
   if (state == PREP_S_CLEANUP_1 || (cached && state == PREP_S_SCAN_SETUP))
     self->native_open->acquisition_spent = TRUE;
   validity_ssm_exchange (ssm, device, label,
@@ -2058,20 +2220,11 @@ validity_open (FpDevice *device)
       g_set_error_literal (&error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT, "isolated beta requires a capture template");
       goto fail;
     }
-  validity_session_open (device);
+  fpi_ssm_start (validity_session_ssm (device), validity_native_open_done);
   return;
 
 fail:
   validity_native_open_done (NULL, device, error);
-}
-
-static void
-validity_cancel (FpDevice *device)
-{
-  (void) device;
-  /* Native interrupt and bulk transfers use the action cancellable directly.
-   * libfprint cancels it before invoking this hook; children drain callbacks
-   * and any worker before completing the action. */
 }
 
 static void
@@ -2081,6 +2234,7 @@ fpi_device_validity_0088_init (FpiDeviceValidity0088 *self)
   validity_session_clear (&self->session);
   self->phase = VALIDITY_PHASE_PLAINTEXT_INIT;
   self->sensitivity = 100;
+  g_signal_connect (self, "notify::removed", G_CALLBACK (validity_removed), NULL);
 }
 
 static void
@@ -2117,6 +2271,8 @@ fpi_device_validity_0088_class_init (FpiDeviceValidity0088Class *klass)
   dev_class->verify  = validity_verify;
   dev_class->identify = validity_identify;
   dev_class->cancel  = validity_cancel;
+  dev_class->suspend = validity_suspend;
+  dev_class->resume  = validity_resume;
 
   fpi_device_class_auto_initialize_features (dev_class);
 }

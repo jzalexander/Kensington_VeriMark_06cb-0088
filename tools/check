@@ -8,7 +8,7 @@ cd "$repo_root"
 for script in tools/build-driver tools/build-initialization-probe \
     tools/build-open-probe tools/check \
     tools/extract-clean-capsule tools/probe-build.sh \
-    tools/probe-enumeration tools/test-protocol; do
+    tools/probe-enumeration tools/test-emulated tools/test-protocol; do
     bash -n "$script"
 done
 git diff --check
@@ -55,7 +55,10 @@ if grep -R -E -q '\bEC_KEY_' drivers/validity-0088; then
 fi
 
 tools/test-protocol
-tools/build-driver
+build_log="$(mktemp)"
+trap 'rm -f -- "$build_log"' EXIT
+tools/build-driver | tee "$build_log"
+tools/test-emulated "$(sed -n 's/^library=//p' "$build_log")"
 tools/test-build-driver-reuse
 
 echo "check: PASS"

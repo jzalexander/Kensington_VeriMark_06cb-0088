@@ -277,34 +277,39 @@ validity_build_flash_sign_command (guint8        partition_id,
 
 #endif /* VALIDITY0088_RESEARCH */
 
-/* Fixed blue-ready command from OUT_024_app.bin / python-validity
- * glow_start_scan; preserve all 125 bytes. */
-#define LED_PAYLOAD_LEN 125U
-static const guint8 led_blue_scan_setup_template[LED_PAYLOAD_LEN] = {
-  0x39, 0x20, 0xbf, 0x02, 0x00, 0xff, 0xff, 0x00,
-  0x00, 0x01, 0xbf, 0x00, 0x20, 0x00, 0x00, 0x00,
-  0x00, 0x00, 0x00, 0x00, 0x00, 0xbf, 0xbf, 0x00,
-  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-  0x20, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-  0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0x00,
-  0x00, 0x00, 0xbf, 0x00, 0x20, 0x00, 0x00, 0x00,
-  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-  0x20, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-  0x00, 0x00, 0x00, 0x00, 0x00
-};
+/* One light program, as Windows builds it (study GAPS-CLOSED G14): a duration
+ * in milliseconds, then six 20-byte steps of time, kind, level, 0x20 and three
+ * colour channels. A solid light runs its first step; a blinking one repeats
+ * four. Only the first step names its channel. The scan program is the one a
+ * Windows capture recorded. */
+#define VALIDITY_LIGHT_BYTES 125U
+#define VALIDITY_LIGHT_LEVEL 0xbf /* 75% */
 
 guint8 *
-validity_build_enroll_scan_setup_command (gsize   *out_len,
-                                          GError **error)
+validity_build_light_command (ValidityLight light, gsize *out_len)
 {
-  (void) error;
-  *out_len = sizeof (led_blue_scan_setup_template);
-  return g_memdup2 (led_blue_scan_setup_template,
-                    sizeof (led_blue_scan_setup_template));
+  static const struct { guint32 duration; guint16 on, off; guint8 channel; } programs[] = {
+    [VALIDITY_LIGHT_SCAN]     = { 180000, 0xffff, 0, 2 },
+    [VALIDITY_LIGHT_ACCEPTED] = { 500, 500, 0, 2 },
+    [VALIDITY_LIGHT_REFUSED]  = { VALIDITY_LIGHT_REFUSED_MS, 75, 75, 0 },
+    [VALIDITY_LIGHT_OFF]      = { 1, 0, 0, 0 },
+  };
+  guint8 *command = g_malloc0 (VALIDITY_LIGHT_BYTES);
+  command[0] = VALIDITY_OP_LIGHT;
+  for (guint i = 0; i < 4; i++)
+    command[1 + i] = programs[light].duration >> (8 * i);
+  for (guint i = 0; light != VALIDITY_LIGHT_OFF && i < 4; i++)
+    {
+      guint8 *step = command + 5 + 20 * i;
+      guint16 time = i % 2 ? programs[light].off : programs[light].on;
+      step[0] = time & 0xff;
+      step[1] = time >> 8;
+      step[4] = i == 0 || programs[light].off != 0;
+      step[5] = i % 2 ? 0 : VALIDITY_LIGHT_LEVEL;
+      step[7] = 0x20;
+      if (i == 0)
+        step[8 + 4 * programs[light].channel] = step[9 + 4 * programs[light].channel] = VALIDITY_LIGHT_LEVEL;
+    }
+  *out_len = VALIDITY_LIGHT_BYTES;
+  return command;
 }

@@ -1525,14 +1525,14 @@ validity_start_strict_tls_handshake (FpiSsm *parent,
       return FALSE;
     }
   FpDevice *device = fpi_ssm_get_device (parent);
-  if (fpi_device_get_current_action (device) != FPI_DEVICE_ACTION_OPEN ||
+  if (!validity_action_makes_session (fpi_device_get_current_action (device)) ||
       destination->cipher_active || destination->handshake_hash_ctx != NULL ||
       destination->fresh_pair_cert_body != NULL || destination->fresh_pair_cert_body_len != 0 ||
       destination->fresh_pair_rsa_blob != NULL || destination->fresh_pair_rsa_blob_len != 0 ||
       destination->fresh_pair_rsa_key != NULL)
     {
       g_set_error_literal (error, G_IO_ERROR, G_IO_ERROR_NOT_INITIALIZED,
-                           "cached TLS requires OPEN with an inactive session");
+                           "cached TLS requires a session being made, with none active");
       return FALSE;
     }
   if (fpi_device_action_is_cancelled (device) ||

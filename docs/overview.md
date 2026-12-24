@@ -28,30 +28,25 @@ NBIS-based enrollment and verification result is invalid because a record
 layout bug caused false accepts. A replacement multi-strip prototype passed
 saved-corpus and augmented simulation tests but then accepted the live right
 middle finger on 2 of 5 attempts. That correlation implementation has been
-retired. The native matcher has completed an isolated, single-user two-view
-enrollment and verification pilot on the physical reader. The isolated beta uses
-the registered enrollment and verification actions with explicit opt-in and
-prepared resources, and now enrolls four distinct repositioned views (raised
-from two) after offline coverage evidence showed two views under-covered genuine
-recognition (9/12 and 3/12 vs 10–12/12). The [2026-11-18 registered smoke](protocol-findings.md#isolated-registered-beta-hardware-smoke)
-covered one right-index enrollment/reload, one match and one right-middle
-rejection on the earlier two-view candidate, with clean close, preserved
-inputs and restored access; it predates the four-view beta and does not cover
-it. A later [post-restart genuine miss](protocol-findings.md#post-restart-verification-miss-and-saved-print-coverage)
-remains unresolved. The four-view beta is validated at build and unit level (the
-isolated libfprint meson suite, including the registered enroll/verify test);
-its recognition on the physical reader is not yet qualified, and the policy
-change still owes the architecture-decision record below. The [private four-view
-pilot](protocol-findings.md#four-view-pilot-cue-ordering) is a separate build and
-print that motivates the four-view coverage but does not itself qualify the
-maintained beta or ordinary placement admission. These are bounded single-user
-results, not system authentication or Windows-comparable accuracy evidence.
+retired. The native matcher replaced it.
+
+The isolated beta uses the registered enrollment, verification and
+identification actions, with explicit opt-in and prepared resources. It enrolls
+twelve views, as Windows does, and accepts a touch when it aligns with one of
+them closely enough ([contract](architecture.md#isolated-registered-beta)). On
+the physical reader, through a private `fprintd`, the enrolled finger matched on
+25 of 26 touches in three sessions on 2026-12-16, and none of 42 touches of
+other fingers was accepted. These are bounded results from one user and one
+reader, not system authentication or Windows-comparable accuracy evidence.
+Recovery from unplugging, and from a sleep of the reader alone, worked on the
+physical reader on 2026-12-24. A sleep of the whole computer has only been run
+against an [emulated reader](architecture.md#native-acquisition-and-extraction).
 Registered OPEN can require complete calibration when supplied an explicit
 local capture template. The [R33.2 candidate](research-history.md#r33-2)
 passed one attended empty-reader OPEN/CLOSE hardware check on 2026-11-15
 with preserved inputs and restored access. An upstream
 warning about the unchanged kernel USB persist setting remains a host
-power-management limitation; suspend/resume and unattended operation are unqualified.
+power-management limitation; unattended operation is unqualified.
 
 ## Core Concepts
 
@@ -78,10 +73,10 @@ Ordinary OPEN establishes a cached volatile session without modifying host
 credentials or device pairing state. Explicitly prepared native sessions also
 require calibration; OPEN alone does not qualify authentication or capture.
 Registered enrollment and verification refuse by default and require explicit
-isolated beta opt-in and a qualified local capture template. Clean verification,
-including non-match, permits another verification on the same OPEN. Enrollment
-and admitted failure or cancellation require action completion, close and a
-fresh OPEN. Report close failure and discard that instance; never repair or
+isolated beta opt-in and a qualified local capture template. A clean action of
+any kind, including a non-match, and a cancelled one permit another on the same
+OPEN. An admitted failure requires action completion, close and a fresh OPEN.
+Report close failure and discard that instance; never repair or
 erase user state to retry. Prompts and delays do not prove physical finger lift.
 Missing or inconsistent cached credentials
 fail before device setup. OPEN never repairs them.
@@ -99,6 +94,7 @@ The available canonical commands and lane limitations are documented in
 
 - repository checks;
 - isolated libfprint build;
+- the driver under the installed `fprintd` against an emulated reader;
 - offline trace analysis;
 - non-persistent device probe.
 
@@ -158,14 +154,13 @@ device identifier, or live cryptographic secret.
   acquisition remains available through the private prepared-session route;
   registered biometric operations require the explicit isolated beta selector.
   Former matcher and repair controls remain inert.
-- Recorded system `fprintd` status is masked/inactive, without a fresh host
-  inspection. Broader live qualification of the registered beta remains open.
+- The system `fprintd` is masked (checked 2026-12-24). Broader live qualification of the registered beta remains open.
   Reject old NBIS and correlation
   templates explicitly and preserve them unless the operator selects removal.
   A qualified replacement will require fresh enrollment.
 - Windows sign-in recognized the enrolled right index and rejected the tested
   unregistered right ring finger on 2026-10-01 UTC. The observed Windows path
   matches in its host driver. See `docs/protocol-findings.md` for evidence.
-- Suspend/resume previously recovered the device, but authentication lifecycle
-  checks must be repeated after the matcher replacement. Reboot recovery
-  remains open.
+- A sleep of the whole computer is not observed: whether it cuts the reader's
+  power still owes a hardware run. Reboot
+  recovery remains open.
