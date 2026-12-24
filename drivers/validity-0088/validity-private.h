@@ -68,7 +68,6 @@ struct _FpiDeviceValidity0088
   FpiSsm            *action_ssm; /* Weak; the running biometric action. */
   FpiSsm            *parked; /* action_ssm while it is parked. */
   gboolean           suspend_pending; /* libfprint waits for the action to park or end. */
-  struct ValidityBetaEnding *ending; /* A failed action waiting to learn whether the reader left. */
   gboolean beta_enabled; /* Frozen at construction, including enrollment stages. */
   /* Windows' capture sensitivity P (dev+0x64, study L2 §4.2): 100, lowered by
    * 10 for each firmware-flagged bad image; tag 26 encodes 260 - P. */
@@ -81,20 +80,19 @@ struct _FpiDeviceValidity0088
  * complete on the reader:
  * - NO_IMAGE: no usable image. The reader ended the capture without one (a
  *   finger lifting mid-capture; the capture is finished on the reader first),
- *   or the firmware flagged the image bad (Windows captures again).
+ *   the firmware flagged the image bad (Windows captures again), or the wait
+ *   was interrupted.
  * - REFUSED_IMAGE: Windows' row-activity test failed (reject reason 7).
- * - TOO_FAST_IMAGE: the firmware flagged the touch too fast (reason 5).
- * - INTERRUPTED: validity_acquisition_interrupt_wait ended it before an image. */
+ * - TOO_FAST_IMAGE: the firmware flagged the touch too fast (reason 5). */
 typedef enum { VALIDITY_ACQUISITION_IMAGE, VALIDITY_ACQUISITION_NO_IMAGE,
-               VALIDITY_ACQUISITION_REFUSED_IMAGE, VALIDITY_ACQUISITION_TOO_FAST_IMAGE,
-               VALIDITY_ACQUISITION_INTERRUPTED } ValidityAcquisitionOutcome;
+               VALIDITY_ACQUISITION_REFUSED_IMAGE, VALIDITY_ACQUISITION_TOO_FAST_IMAGE } ValidityAcquisitionOutcome;
 
 gboolean validity_start_native_acquisition (FpiSsm *parent,
                                              ValidityFeatureExtractResult **destination,
                                              ValidityAcquisitionOutcome *outcome,
                                              GError **error);
 /* Stop waiting for a finger: a capture whose image is not ready yet is stopped
- * on the reader and ends INTERRUPTED. One already being read or extracted goes
+ * on the reader and ends NO_IMAGE. One already being read or extracted goes
  * on to its own outcome. */
 void validity_acquisition_interrupt_wait (FpiDeviceValidity0088 *self);
 gboolean validity_session_slept (const ValidityNativeOpen *open);

@@ -1844,7 +1844,7 @@ validity_acquisition_state (FpiSsm *ssm, FpDevice *device)
    * an outcome, not a failure. */
   if (state <= ACQUIRE_WAIT && g_cancellable_is_cancelled (operation->wait))
     {
-      operation->ended = VALIDITY_ACQUISITION_INTERRUPTED;
+      operation->ended = VALIDITY_ACQUISITION_NO_IMAGE;
       if (operation->armed)
         validity_acquisition_finish (ssm, FINISH_STOP);
       else

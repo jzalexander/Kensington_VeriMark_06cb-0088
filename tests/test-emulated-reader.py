@@ -397,6 +397,43 @@ class Emulated(unittest.TestCase):
         s.call("Release")
         self.assert_usable()
 
+    def lose_a_transfer(self):
+        """A verification whose image read fails while the reader stays; the
+        driver is now waiting to learn whether the reader has left."""
+        s = self.s
+        self.claim_and_wait()
+        images = commands(s.log()).count("51")
+        s.reader("break 51 1")
+        s.touch(1, 300)
+        s.until(lambda: commands(s.log()).count("51") > images, "the image read")
+        return time.monotonic()
+
+    def test_transfer_error_without_a_removal(self):
+        s = self.s
+        failed = self.lose_a_transfer()
+        self.assertEqual(s.status(), ("verify-unknown-error", True))
+        self.assertGreater(time.monotonic() - failed, 0.9, "did not wait for a removal")
+        s.call("VerifyStop")
+        s.call("Release")
+        self.assert_usable()
+
+    def test_cancel_while_waiting_for_a_removal(self):
+        s = self.s
+        self.lose_a_transfer()
+        s.call("VerifyStop")
+        s.call("Release")
+        self.assertNotIn(MATCH, s.events)
+        self.assert_usable()
+
+    def test_sleep_while_waiting_for_a_removal(self):
+        s = self.s
+        self.lose_a_transfer()
+        s.sleep("reset")
+        self.assertEqual(s.status(), ("verify-unknown-error", True))
+        s.call("VerifyStop")
+        s.call("Release")
+        self.assert_usable()
+
     # --- logging in through pam_fprintd ---
 
     def login_ends(self, login):
@@ -448,7 +485,9 @@ class Emulated(unittest.TestCase):
         s = self.s
         self.claim_and_wait()
         s.reader("unplug")
+        unplugged = time.monotonic()
         self.assertEqual(s.status(), ("verify-disconnected", True))
+        self.assertLess(time.monotonic() - unplugged, 0.9, "the removal did not end the wait")
         s.until(s.post("VerifyStop"), "VerifyStop")
         s.until(s.post("Release"), "Release")
         s.until(lambda: not s.find_default(), "the reader to go")
@@ -511,7 +550,7 @@ class Emulated(unittest.TestCase):
                 if attempt("Claim", SELF)[1] is None and attempt("VerifyStart", ANY)[1] is None:
                     for _ in range(rand.randint(1, 5)):
                         act = rand.choice(("touch", "touch", "tap", "sleep keep", "sleep reset", "sleep replug",
-                                           "unplug", "fail", "cut", "refuse", "wait", "stop"))
+                                           "unplug", "fail", "cut", "break", "refuse", "wait", "stop"))
                         trail[-1].append(act)
                         if act in ("touch", "tap"):
                             s.reader(f"touch {finger} {300 if act == 'touch' else rand.randint(5, 80)} "
@@ -522,7 +561,7 @@ class Emulated(unittest.TestCase):
                             s.reader("unplug")
                             s.quiet(rand.random() / 5)
                             s.reader("plug")
-                        elif act in ("fail", "cut", "refuse"):
+                        elif act in ("fail", "cut", "break", "refuse"):
                             s.reader(f"{act} {rand.choice(('02', '39', '04', '51', '06', '5b', '52'))} 1")
                         elif act == "stop":
                             break
@@ -534,6 +573,7 @@ class Emulated(unittest.TestCase):
                     self.assertNotIn(MATCH, s.events)
                 s.reader("fail 00 0")
                 s.reader("cut 00 0")
+                s.reader("break 00 0")
                 s.reader("refuse 00 0")
                 s.reader("plug")
                 s.quiet(0.75)

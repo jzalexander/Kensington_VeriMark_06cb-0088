@@ -158,19 +158,12 @@ typedef struct {
   ValidityBetaWork *work;
 } ValidityBetaAction;
 
-/* An unplugged reader first fails the running transfer; the hub reports it gone
- * a little later (0.27 s, live 2026-12-24). Only then is it known as
- * removed, so an action that failed that way waits this long before it ends. */
-enum { VALIDITY_BETA_REMOVAL_MS = 1000 };
-typedef struct ValidityBetaEnding {
-  ValidityBetaAction *action;
-  GError *error;
-  GSource *timeout; /* Owned by the main context. */
-} ValidityBetaEnding;
-static void validity_beta_end (FpDevice *device, GError *error);
-
-/* LIGHT is the cleanup state: it runs however the action ends. */
-enum { BETA_SESSION, BETA_CAPTURE, BETA_ABSORB, BETA_SCORE, BETA_LIGHT, BETA_STATES };
+/* LIGHT and REMOVAL are cleanup states: they run however the action ends.
+ * An unplugged reader first fails the running transfer; the hub reports it gone
+ * a little later (0.27 s, live 2026-12-24), and only then does libfprint know.
+ * So an action that failed that way waits for the report before it ends. */
+enum { BETA_SESSION, BETA_CAPTURE, BETA_ABSORB, BETA_SCORE, BETA_LIGHT, BETA_REMOVAL, BETA_STATES };
+#define VALIDITY_BETA_REMOVAL_MS 1000
 
 static void
 validity_beta_work_free (gpointer data)
@@ -471,13 +464,19 @@ validity_beta_rearm (FpiSsm *ssm)
   fpi_ssm_jump_to_state (ssm, BETA_SESSION);
 }
 
+static gboolean
+validity_beta_removed (FpDevice *device)
+{
+  gboolean removed;
+  g_object_get (device, "removed", &removed, NULL);
+  return removed;
+}
+
 /* Whether the action's client or its reader has gone, whatever came of it. */
 static gboolean
 validity_beta_over (FpDevice *device, const ValidityBetaAction *action, GError **error)
 {
-  gboolean removed;
-  g_object_get (device, "removed", &removed, NULL);
-  if (!removed)
+  if (!validity_beta_removed (device))
     return g_cancellable_set_error_if_cancelled (action->cancel, error);
   g_propagate_error (error, fpi_device_error_new (FP_DEVICE_ERROR_REMOVED));
   return TRUE;
@@ -506,15 +505,12 @@ validity_beta_park (FpiSsm *ssm)
   fpi_device_suspend_complete (device, NULL);
 }
 
-/* Let a parked action go on, or end it with `error`. */
+/* Let a parked action go on; it ends at once if it is over. */
 static void
-validity_beta_unpark (FpiDeviceValidity0088 *self, GError *error)
+validity_beta_unpark (FpiDeviceValidity0088 *self)
 {
-  FpiSsm *ssm = g_steal_pointer (&self->parked);
-  if (error)
-    fpi_ssm_mark_failed (ssm, error);
-  else
-    fpi_ssm_jump_to_state (ssm, BETA_SESSION);
+  if (self->parked)
+    fpi_ssm_jump_to_state (g_steal_pointer (&self->parked), BETA_SESSION);
 }
 
 /* libfprint calls this only while an action runs. */
@@ -537,8 +533,7 @@ validity_resume (FpDevice *device)
 {
   FpiDeviceValidity0088 *self = FPI_DEVICE_VALIDITY_0088 (device);
   fpi_device_resume_complete (device, NULL);
-  if (self->parked)
-    validity_beta_unpark (self, NULL);
+  validity_beta_unpark (self);
 }
 
 /* The acquisition ends itself on the action's cancellable, which libfprint
@@ -546,9 +541,7 @@ validity_resume (FpDevice *device)
 void
 validity_cancel (FpDevice *device)
 {
-  FpiDeviceValidity0088 *self = FPI_DEVICE_VALIDITY_0088 (device);
-  if (self->parked)
-    validity_beta_unpark (self, NULL);
+  validity_beta_unpark (FPI_DEVICE_VALIDITY_0088 (device));
 }
 
 /* libfprint never resumes a removed device, and reports the removal only once
@@ -557,12 +550,11 @@ void
 validity_removed (FpDevice *device)
 {
   FpiDeviceValidity0088 *self = FPI_DEVICE_VALIDITY_0088 (device);
-  if (self->parked)
-    validity_beta_unpark (self, fpi_device_error_new (FP_DEVICE_ERROR_REMOVED));
-  else if (self->ending)
+  validity_beta_unpark (self);
+  if (self->action_ssm && fpi_ssm_get_cur_state (self->action_ssm) == BETA_REMOVAL)
     {
-      g_source_destroy (self->ending->timeout);
-      validity_beta_end (device, fpi_device_error_new (FP_DEVICE_ERROR_REMOVED));
+      fpi_ssm_cancel_delayed_state_change (self->action_ssm);
+      fpi_ssm_next_state (self->action_ssm);
     }
 }
 
@@ -668,7 +660,15 @@ validity_beta_state (FpiSsm *ssm, FpDevice *device)
       validity_beta_light (ssm);
       return;
     }
-  if (g_cancellable_set_error_if_cancelled (action->cancel, &error))
+  if (state == BETA_REMOVAL)
+    {
+      if (validity_transfer_failed (fpi_ssm_get_error (ssm)) && !validity_beta_removed (device))
+        fpi_ssm_next_state_delayed (ssm, VALIDITY_BETA_REMOVAL_MS);
+      else
+        fpi_ssm_next_state (ssm);
+      return;
+    }
+  if (validity_beta_over (device, action, &error))
     goto fail;
   if (state <= BETA_CAPTURE && FPI_DEVICE_VALIDITY_0088 (device)->suspend_pending)
     {
@@ -689,7 +689,7 @@ validity_beta_state (FpiSsm *ssm, FpDevice *device)
     case BETA_ABSORB:
       {
         const ValidityBetaRefusal *refused = NULL;
-        if (action->outcome == VALIDITY_ACQUISITION_NO_IMAGE || action->outcome == VALIDITY_ACQUISITION_INTERRUPTED)
+        if (action->outcome == VALIDITY_ACQUISITION_NO_IMAGE)
           {
             /* Nothing was captured and the reader's capture is finished: wait
              * for the next placement in the same action, after a sleep if one
@@ -748,16 +748,17 @@ validity_beta_drained (const GError *error)
   return error == NULL || g_error_matches (error, G_IO_ERROR, G_IO_ERROR_CANCELLED);
 }
 
-/* Report the action's result; `action` ends here. */
+/* libfprint itself turns any result of a removed device into "removed", but it
+ * would still pass on a match reported before that, so none is. */
 static void
-validity_beta_report (FpDevice *device, ValidityBetaAction *action, GError *error)
+validity_beta_done (FpiSsm *ssm, FpDevice *device, GError *error)
 {
+  ValidityBetaAction *action = fpi_ssm_get_data (ssm);
   FpiDeviceValidity0088 *self = FPI_DEVICE_VALIDITY_0088 (device);
-  if (g_error_matches (error, G_USB_DEVICE_ERROR, G_USB_DEVICE_ERROR_NO_DEVICE))
-    {
-      g_clear_error (&error);
-      error = fpi_device_error_new (FP_DEVICE_ERROR_REMOVED);
-    }
+  g_assert (self->action_ssm == ssm && self->parked == NULL && self->native_open == action->open &&
+            fpi_device_get_current_action (device) == action->action &&
+            fpi_device_get_cancellable (device) == action->cancel);
+  self->action_ssm = NULL;
   if (!error) validity_beta_over (device, action, &error);
   if (action->work->enrolling)
     {
@@ -808,44 +809,6 @@ validity_beta_report (FpDevice *device, ValidityBetaAction *action, GError *erro
       self->suspend_pending = FALSE;
       fpi_device_suspend_complete (device, NULL);
     }
-}
-
-/* End the action that waited: with `error`, or with its own. */
-static void
-validity_beta_end (FpDevice *device, GError *error)
-{
-  g_autofree ValidityBetaEnding *ending = g_steal_pointer (&FPI_DEVICE_VALIDITY_0088 (device)->ending);
-  if (error)
-    g_error_free (ending->error);
-  validity_beta_report (device, ending->action, error ? error : ending->error);
-}
-
-static void
-validity_beta_not_removed (FpDevice *device, gpointer data)
-{
-  (void) data;
-  validity_beta_end (device, NULL);
-}
-
-static void
-validity_beta_done (FpiSsm *ssm, FpDevice *device, GError *error)
-{
-  ValidityBetaAction *action = fpi_ssm_get_data (ssm);
-  FpiDeviceValidity0088 *self = FPI_DEVICE_VALIDITY_0088 (device);
-  gboolean removed;
-  g_assert (self->action_ssm == ssm && self->parked == NULL && self->native_open == action->open &&
-            fpi_device_get_current_action (device) == action->action &&
-            fpi_device_get_cancellable (device) == action->cancel);
-  self->action_ssm = NULL;
-  g_object_get (device, "removed", &removed, NULL);
-  if (removed || !validity_transfer_failed (error))
-    {
-      validity_beta_report (device, action, error);
-      return;
-    }
-  self->ending = g_new (ValidityBetaEnding, 1);
-  *self->ending = (ValidityBetaEnding) { action, error,
-    fpi_device_add_timeout (device, VALIDITY_BETA_REMOVAL_MS, validity_beta_not_removed, NULL, NULL) };
 }
 
 static void

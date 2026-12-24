@@ -23,6 +23,8 @@
  *                   first, and the hub reports the reader gone a little later
  *   fail OP N       the Nth next command OP (hex) finds the reader gone
  *   cut OP N        the same, seen as an unplug
+ *   break OP N      the Nth next command OP is lost to a failed transfer; the
+ *                   reader stays
  *   refuse OP N     the Nth next command OP is answered with status 0x0404
  *   slow OP MS      the next command OP is answered after MS
  *   state           counters, light and capture state
@@ -111,9 +113,9 @@ static struct {
   guint resets, opens, handshakes, stale_records;
   const gchar *light;          /* the last program sent */
   gint64 slept_ns;
-  gint fail_op, fail_count, cut_op, cut_count, refuse_op, refuse_count, slow_op;
+  gint fail_op, fail_count, cut_op, cut_count, break_op, break_count, refuse_op, refuse_count, slow_op;
   gint64 slow_ms, reply_at;
-} emu = { .light = "none", .fail_op = -1, .cut_op = -1, .refuse_op = -1, .slow_op = -1 };
+} emu = { .light = "none", .fail_op = -1, .cut_op = -1, .break_op = -1, .refuse_op = -1, .slow_op = -1 };
 
 typedef struct { libusb_device *device; libusb_hotplug_event event; } HotplugEvent;
 
@@ -345,7 +347,7 @@ plain_reply (const guint8 *bytes, gsize n)
   return reply;
 }
 
-/* One command the reader accepted; returns FALSE if it left the bus. */
+/* One command; returns FALSE if its transfer fails. */
 static gboolean
 reader_command (const guint8 *command, gsize n, gboolean encrypted)
 {
@@ -366,6 +368,11 @@ reader_command (const guint8 *command, gsize n, gboolean encrypted)
       emu.cut_op = -1;
       emu.return_at = now_ms () + 600;
       reader_unplug ();
+      return FALSE;
+    }
+  if (op == emu.break_op && --emu.break_count == 0)
+    {
+      emu.break_op = -1;
       return FALSE;
     }
   if (op == emu.slow_op)
@@ -487,7 +494,7 @@ transfer_ready (Pending *p, gint64 now)
     {
     case 0x01:
       if (!reader_receive (t->buffer, t->length))
-        t->status = emu.leave_at != 0 ? LIBUSB_TRANSFER_ERROR : LIBUSB_TRANSFER_NO_DEVICE;
+        t->status = emu.reader != NULL ? LIBUSB_TRANSFER_ERROR : LIBUSB_TRANSFER_NO_DEVICE;
       else
         t->actual_length = t->length;
       return TRUE;
@@ -693,11 +700,13 @@ control (const gchar *line)
       reader_arrive ();
       return g_strdup ("ok");
     }
-  if ((g_str_equal (word[0], "fail") || g_str_equal (word[0], "cut") || g_str_equal (word[0], "refuse")) && words == 3)
+  if ((g_str_equal (word[0], "fail") || g_str_equal (word[0], "cut") ||
+       g_str_equal (word[0], "break") || g_str_equal (word[0], "refuse")) && words == 3)
     {
       gint op = strtol (word[1], NULL, 16), count = atoi (word[2]);
       if (word[0][0] == 'f') { emu.fail_op = op; emu.fail_count = count; }
       else if (word[0][0] == 'c') { emu.cut_op = op; emu.cut_count = count; }
+      else if (word[0][0] == 'b') { emu.break_op = op; emu.break_count = count; }
       else { emu.refuse_op = op; emu.refuse_count = count; }
       return g_strdup ("ok");
     }

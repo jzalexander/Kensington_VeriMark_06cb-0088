@@ -88,7 +88,7 @@ def main():
                 'test-pairing-snapshot.c', 'test-tls-crypto.c',
                 'test-cached-tls.c', 'test-native-open.c',
                 'validity-test-peer.h', 'validity-test-calibration.h',
-                'validity-test-features.h')
+                'validity-test-features.h', 'validity-test-reader.h')
         }
 
         bin_dir = Path(tmp) / 'bin'
@@ -100,18 +100,15 @@ def main():
         env = dict(os.environ)
         env['PATH'] = str(bin_dir) + os.pathsep + env['PATH']
 
-        originals = {
-            'driver': (driver / 'validity.c').read_bytes(),
-            'root integration': (prepared / 'meson.build').read_bytes(),
-            'driver integration':
-                (prepared / 'libfprint/meson.build').read_bytes(),
-        }
+        patched = sorted({line[6:].strip() for p in patches
+                          for line in Path(p).read_text().splitlines()
+                          if line.startswith('+++ b/')} - {'tests/meson.build'})
+        originals = {path: path.read_bytes() for path in
+                     (driver / 'validity.c', *(prepared / name for name in patched))}
 
         def restore():
-            (driver / 'validity.c').write_bytes(originals['driver'])
-            (prepared / 'meson.build').write_bytes(originals['root integration'])
-            (prepared / 'libfprint/meson.build').write_bytes(
-                originals['driver integration'])
+            for path, original in originals.items():
+                path.write_bytes(original)
             tests_meson.write_bytes(patched_tests)
             for name in refreshed_sources:
                 (prepared / 'tests' / name).write_text('stale test source\n')
@@ -120,8 +117,7 @@ def main():
             ('first setup', None),
             ('accepted reuse', None),
             ('driver', driver / 'validity.c'),
-            ('root integration', prepared / 'meson.build'),
-            ('driver integration', prepared / 'libfprint/meson.build'),
+            *((name, prepared / name) for name in patched),
             ('test integration prefix', tests_meson),
             ('test integration suffix', tests_meson),
             ('test integration before setup', tests_meson),
@@ -140,7 +136,7 @@ def main():
                 mismatch.write_bytes(original + alteration if 'suffix' in name
                                      else alteration + original)
             before = snapshot(prepared)
-            calls = Path(tmp) / (name.replace(' ', '-') + '.calls')
+            calls = Path(tmp) / (name.replace(' ', '-').replace('/', '-') + '.calls')
             run_env = dict(env, BUILD_REUSE_CALLS=str(calls))
             result = subprocess.run(
                 [str(fixture / 'tools/build-driver')], cwd=fixture,
